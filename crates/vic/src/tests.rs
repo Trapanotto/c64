@@ -647,7 +647,8 @@ fn lightpen_once_per_frame() {
     v.set_lightpen(true);
     assert!(v.irq());
     assert_eq!(v.read(0x14), 120);
-    assert_eq!(v.read(0x13), (X0[30] >> 1) as u8);
+    // 6569: a trigger in cycle N latches the X of cycle N+1 (lp-trigger test2)
+    assert_eq!(v.read(0x13), (X0[31] >> 1) as u8);
     v.write(0x19, 8);
     v.set_lightpen(false);
     v.set_lightpen(true);
