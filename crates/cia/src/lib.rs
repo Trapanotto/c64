@@ -29,11 +29,18 @@
 //! * Timer B counting timer A underflows / CNT edges: the event enters the count pipeline in
 //!   the tick of the underflow (edge), the decrement follows two ticks later.
 //! * PB6/PB7: pulse = high for the tick of the underflow. Toggle flips on underflow; START 0->1
-//!   sets it high at once and again in tick N+2 (winning over an underflow in that tick).
+//!   sets it high at once and, without force load, again in tick N+2 (winning over an underflow).
 //! * TOD: pin pulses (50/60 Hz, `set_tod_hz`) are derived from the 985248 Hz clock by an integer
-//!   accumulator (acc += hz; pulse when acc >= 985248). CRA bit 7 selects 5 or 6 pulses per tenth.
-//! * SDR output: each timer A underflow is one CNT edge (falling on odd, rising on even), 16
-//!   underflows per byte, SP flag set in the tick of the 16th underflow.
+//!   accumulator (acc += hz; pulse when acc >= 985248), free running. The divider counts pulses
+//!   up to 6 and wraps there; it is compared with 5 (CRA bit 7) or 6 only at a pulse. It is reset when the
+//!   stopped clock is started by a tenths write. Each digit is a binary counter whose carry is a
+//!   comparison by value (9 -> 0 with carry, 59 -> 00, hours 09 -> 10, 12 -> 01, 11 -> 12 flips
+//!   PM). After reset the clock stands at 01:00:00.0. The alarm is compared after every change of
+//!   time or alarm, writes included; ICR bit 2 is set when the match begins.
+//! * SDR output: an idle shift register takes a written byte at once (CNT low, first bit on SP);
+//!   each timer A underflow is one CNT edge; the 15th underflow after that is the 8th rising
+//!   edge, and ICR bit 3 follows 4 cycles later (or 4 cycles after the next underflow if that
+//!   comes earlier).
 
 use c64_common::impl_snap;
 
@@ -161,6 +168,8 @@ pub struct Cia {
     tlatch: [u8; 4],
     latched: bool,
     tod_stop: bool,
+    /// alarm comparator output: ICR bit 2 is set when it becomes true
+    alarm_eq: bool,
     tod_div: u8,
     tod_acc: u32,
     tod_hz: u32,
@@ -168,11 +177,14 @@ pub struct Cia {
 impl_snap!(Cia {
     pr, ddr, ta, tb, icr_data, icr_mask, irq_line, mask_eff, rd_hist, icr_shadow, flag_low, cnt_level, cnt_edge, sp_in,
     sdr, shift, tx_buf, tx_cnt, cnt_out, sp_out, rx_shift, rx_cnt, sdr_irq,
-    tod, alarm, tlatch, latched, tod_stop, tod_div, tod_acc, tod_hz
+    tod, alarm, tlatch, latched, tod_stop, alarm_eq, tod_div, tod_acc, tod_hz
 });
 
-fn bcd_inc(x: u8) -> u8 {
-    if x & 0x0f == 9 { (x & 0xf0).wrapping_add(0x10) } else { x + 1 }
+/// Seconds/minutes: 4-bit low and 3-bit high digit counter, carries by value comparison.
+/// None: 59 -> 00 with carry to the next register.
+fn sexa_inc(x: u8) -> Option<u8> {
+    if x == 0x59 { return None; }
+    Some(if x & 0x0f == 9 { (x + 0x10) & 0x70 } else { (x & 0x70) | ((x + 1) & 0x0f) })
 }
 
 impl Cia {
@@ -182,13 +194,14 @@ impl Cia {
         c
     }
 
-    /// Reset (datasheet): registers 0, timer latches all ones, TOD running at 01:00:00.0 AM,
-    /// CNT pulled high, FLAG idle high.
+    /// Reset (datasheet): registers 0, timer latches all ones, TOD stopped at 01:00:00.0 AM
+    /// (CIA/tod/powerup), CNT pulled high, FLAG idle high.
     pub fn reset(&mut self) {
         let hz = if self.tod_hz == 0 { 60 } else { self.tod_hz };
         *self = Self::default();
         self.tod_hz = hz;
         self.tod[3] = 0x01;
+        self.tod_stop = true;
         self.ta.latch = 0xffff;
         self.tb.latch = 0xffff;
         self.cnt_level = true;
@@ -290,9 +303,12 @@ impl Cia {
                 self.tod_acc -= PHI2_HZ;
                 self.tod_div += 1;
                 let per = if self.ta.cr & 0x80 != 0 { 5 } else { 6 };
-                if self.tod_div >= per {
+                if self.tod_div == per {
                     self.tod_div = 0;
                     if self.tod_tenth() { set |= 4; }
+                } else if self.tod_div >= 6 {
+                    // 50 Hz selected after the divider passed 5: it wraps (CIA/tod/hzsync6)
+                    self.tod_div = 0;
                 }
             }
         }
@@ -328,29 +344,38 @@ impl Cia {
     fn tod_tenth(&mut self) -> bool {
         if self.tod_stop { return false; }
         let t = &mut self.tod;
-        if t[0] < 9 {
-            t[0] += 1;
+        if t[0] != 9 {
+            t[0] = (t[0] + 1) & 0x0f;
         } else {
             t[0] = 0;
-            if t[1] != 0x59 {
-                t[1] = bcd_inc(t[1]);
+            if let Some(s) = sexa_inc(t[1]) {
+                t[1] = s;
             } else {
                 t[1] = 0;
-                if t[2] != 0x59 {
-                    t[2] = bcd_inc(t[2]);
+                if let Some(m) = sexa_inc(t[2]) {
+                    t[2] = m;
                 } else {
                     t[2] = 0;
                     let pm = t[3] & 0x80;
-                    let h = t[3] & 0x1f;
-                    t[3] = match h {
+                    t[3] = match t[3] & 0x1f {
                         0x12 => 0x01 | pm,
                         0x11 => 0x12 | (pm ^ 0x80),
-                        _ => bcd_inc(h) | pm,
+                        0x09 => 0x10 | pm,
+                        h => (h & 0x10) | ((h + 1) & 0x0f) | pm,
                     };
                 }
             }
         }
-        self.tod == self.alarm
+        self.alarm_edge()
+    }
+
+    /// The alarm comparator is edge triggered: true when time == alarm becomes true
+    /// (CIA/tod/4tod, 5tod, 6tod: no new alarm while the time stays equal).
+    fn alarm_edge(&mut self) -> bool {
+        let eq = self.tod == self.alarm;
+        let edge = eq && !self.alarm_eq;
+        self.alarm_eq = eq;
+        edge
     }
 
     fn pb_levels(&self) -> (u8, u8) {
@@ -471,16 +496,18 @@ impl Cia {
         if i == 3 && v & 0x1f == 0x12 { v ^= 0x80; }
         if self.tb.cr & 0x80 != 0 {
             self.alarm[i] = v;
-            return;
+        } else {
+            self.tod[i] = v;
+            if i == 3 {
+                self.tod_stop = true;
+            } else if i == 0 && self.tod_stop {
+                // the divider restarts only with the clock (CIA/tod/hzsync0/1/3)
+                self.tod_stop = false;
+                self.tod_div = 0;
+            }
         }
-        self.tod[i] = v;
-        if i == 3 {
-            self.tod_stop = true;
-        } else if i == 0 {
-            self.tod_stop = false;
-            self.tod_div = 0;
-            self.tod_acc = 0;
-        }
+        // the alarm comparator also sees written values (CIA/tod/alarm-cond, alarm-cond2)
+        if self.alarm_edge() { self.icr_data |= 4; }
     }
 }
 
@@ -981,6 +1008,93 @@ mod tests {
         c.write(8, 0);
         ticks(&mut c, 98_525);
         assert_eq!(pk(&c, 8), 1);
+    }
+
+    /// One tenth at 50 Hz input (5 pulses at 50 Hz = 98525 ticks).
+    const TENTH: u32 = 98_525;
+
+    #[test]
+    fn tod_stopped_after_reset_until_tenths_write() {
+        // CIA/tod/powerup
+        let mut c = Cia::new();
+        ticks(&mut c, 3 * TENTH);
+        assert_eq!((pk(&c, 11), pk(&c, 10), pk(&c, 9), pk(&c, 8)), (0x01, 0, 0, 0));
+        c.write(8, 0);
+        ticks(&mut c, TENTH);
+        assert_eq!(pk(&c, 8), 1);
+    }
+
+    #[test]
+    fn tod_digits_count_binary_and_carry_by_value() {
+        // CIA/tod/fix-tsec, fix-sec, fix-min, fix-hour: (register, written, next)
+        let cases = [
+            (8, 0x0a, 0x0b), (8, 0x0f, 0x00),
+            (9, 0x0f, 0x00), (9, 0x69, 0x70), (9, 0x79, 0x00), (9, 0x7f, 0x70),
+            (10, 0x5f, 0x50), (10, 0x09, 0x10),
+            (11, 0x09, 0x10), (11, 0x19, 0x1a), (11, 0x1f, 0x10), (11, 0x11, 0x92), (11, 0x00, 0x01),
+        ];
+        for (reg, val, next) in cases {
+            let mut c = Cia::new();
+            c.set_tod_hz(60);
+            c.write(CRA, 0x00);
+            // all lower registers at their carry value so that one tenth reaches `reg`
+            let mut t = [0x09u8, 0x59, 0x59, 0x01];
+            t[reg as usize - 8] = val;
+            set_tod(&mut c, t[3], t[2], t[1], t[0]);
+            ticks(&mut c, TENTH);
+            assert_eq!(pk(&c, reg), next, "reg {reg} value {val:02x}");
+        }
+    }
+
+    #[test]
+    fn tod_divider_reset_only_when_clock_starts() {
+        // CIA/tod/hzsync0/1: a tenths write to the running clock keeps the divider phase
+        let mut c = Cia::new();
+        c.set_tod_hz(50);
+        c.write(CRA, 0x80);
+        set_tod(&mut c, 0, 0, 0, 0);
+        ticks(&mut c, 3 * 19_705); // 3 pulses
+        c.write(8, 0);
+        ticks(&mut c, 2 * 19_705 + 10);
+        assert_eq!(pk(&c, 8), 1);
+        // stopping and starting again resets it
+        c.write(11, 0);
+        ticks(&mut c, 3 * 19_705);
+        c.write(8, 0);
+        ticks(&mut c, 2 * 19_705 + 10);
+        assert_eq!(pk(&c, 8), 0);
+    }
+
+    #[test]
+    fn tod_divider_wraps_after_six_when_switched_to_50hz() {
+        // CIA/tod/hzsync6: 5 pulses at 60 Hz, then 50 Hz: the tenth comes at pulse 11
+        let mut c = Cia::new();
+        c.set_tod_hz(50);
+        set_tod(&mut c, 0, 0, 0, 0);
+        ticks(&mut c, 5 * 19_705 + 10);
+        c.write(CRA, 0x80);
+        ticks(&mut c, 5 * 19_705);
+        assert_eq!(pk(&c, 8), 0);
+        ticks(&mut c, 19_705);
+        assert_eq!(pk(&c, 8), 1);
+    }
+
+    #[test]
+    fn tod_alarm_edge_triggered_also_on_writes() {
+        // CIA/tod/alarm-cond, 4tod/5tod/6tod: setting time == alarm raises the flag once
+        let mut c = Cia::new();
+        set_tod(&mut c, 0x01, 0, 0, 0);
+        assert_eq!(pk(&c, ICR) & 4, 0);
+        c.write(11, 0x00); // 00:00:00.0 == alarm
+        assert_eq!(c.read(ICR, 0, 0) & 4, 4);
+        set_tod(&mut c, 0, 0, 0, 0); // stays equal: no new flag
+        assert_eq!(pk(&c, ICR) & 4, 0);
+        // alarm written equal to the time (alarm-cond2)
+        c.write(8, 0);
+        ticks(&mut c, 2 * TENTH);
+        c.write(CRB, 0x80);
+        c.write(8, 2);
+        assert_eq!(pk(&c, ICR) & 4, 4);
     }
 
     #[test]
