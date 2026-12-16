@@ -482,9 +482,10 @@ impl Vic {
                 self.vbuf[i] = mem.vic_read(self.vm_base() | self.vc);
                 self.cbuf[i] = mem.color_read(self.vc) & 0x0f;
             } else {
-                // AEC still high: the CPU drives the bus
+                // AEC still high: the VIC reads $ff and colour 0 ("black $ff
+                // chars", fldscroll-2A/2B readme)
                 self.vbuf[i] = 0xff;
-                self.cbuf[i] = 0x0f;
+                self.cbuf[i] = 0x00;
             }
         }
     }

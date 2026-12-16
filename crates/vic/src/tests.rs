@@ -421,7 +421,7 @@ fn fli_bug_mid_line_bad_line() {
     }
     assert_eq!(low, (15..=54).collect::<Vec<u8>>());
     for col in 124..148 {
-        assert_eq!(px(&v, 100, col), 15, "col {col}");
+        assert_eq!(px(&v, 100, col), 0, "col {col}");
     }
     assert_eq!(px(&v, 100, 148), 1);
     assert_eq!(px(&v, 100, 149), BG);
