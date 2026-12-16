@@ -60,9 +60,10 @@ fn main() {
             break;
         }
     }
-    let ch = |b: u8| match b & 0x7f {
+    let ch = |b: u8| match if b & 0x80 != 0 && (1..=26).contains(&(b & 0x7f)) { b & 0x7f | 0x40 } else { b & 0x7f } {
         0 => '@',
         b @ 1..=26 => (b + 64) as char,
+        b @ 0x41..=0x5a => (b + 32) as char, // reversed letters in lower case
         b @ 32..=63 => b as char,
         _ => '.',
     };
