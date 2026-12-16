@@ -48,6 +48,8 @@ pub struct Sys {
     /// Die CPU ist per RDY angehalten: ihr wiederholter Lesezugriff hat keine Wirkung.
     pub(crate) stalled: bool,
     pub cycles: u64,
+    /// Letzter Schreibzugriff auf $D7FF: Ergebnisregister der VICE-Testprogramme.
+    pub test_exit: Option<u8>,
     pub(crate) iec_clk: bool,
     pub(crate) iec_data: bool,
 }
@@ -108,6 +110,7 @@ impl Sys {
             restore: 0,
             stalled: false,
             cycles: 0,
+            test_exit: None,
             iec_clk: false,
             iec_data: false,
         }
@@ -121,6 +124,7 @@ impl Sys {
         self.ddr = 0;
         self.port = 0;
         self.float_until = [0; 2];
+        self.test_exit = None;
         self.restore = 0;
         self.vic.reset();
         self.cia1.reset();
@@ -294,7 +298,12 @@ impl Sys {
         let r = (a & 0xf) as u8;
         match a >> 8 & 0xf {
             0..=3 => self.vic.write((a & 0x3f) as u8, v),
-            4..=7 => self.sid.write((a & 0x1f) as u8, v),
+            4..=7 => {
+                if a == 0xd7ff {
+                    self.test_exit = Some(v)
+                }
+                self.sid.write((a & 0x1f) as u8, v)
+            }
             8..=0xb => self.color[(a & 0x3ff) as usize] = v & 0xf,
             0xc => {
                 self.cia1.write(r, v);

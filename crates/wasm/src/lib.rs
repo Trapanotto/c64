@@ -326,3 +326,8 @@ pub extern "C" fn c64_bp_remove(a: u32) {
 pub extern "C" fn c64_bp_clear() {
     st().m.bp_clear()
 }
+/// Ergebnisregister $D7FF der VICE-Testprogramme, -1 solange nichts geschrieben wurde.
+#[no_mangle]
+pub extern "C" fn c64_test_exit() -> i32 {
+    st().m.sys.test_exit.map_or(-1, |v| v as i32)
+}

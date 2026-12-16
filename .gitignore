@@ -6,3 +6,4 @@ web/public/roms/
 roms/user/
 testdata/cpu/*.json
 .claude/
+testdata/vice/

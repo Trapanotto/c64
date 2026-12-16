@@ -159,6 +159,7 @@ c64_peek(space,addr)->u8                      space 0 CPU-Sicht, 1 RAM, 2 1541; 
 c64_poke(space,addr,val)                      space 0 oder 1
 c64_disasm(space,addr,lines)->u32             Text: je Zeile "ADDR<TAB>BYTES<TAB>MNEMONIC\n"; Rueckgabe: Folgeadresse
 c64_set_reg(which,val)                        0 PC 1 A 2 X 3 Y 4 SP 5 P
+c64_test_exit()->i32                          letzter Wert in $D7FF (VICE-Testprogramme), sonst -1
 c64_bp_add(addr) c64_bp_remove(addr) c64_bp_clear()  Ausfuehrungs-Haltepunkte der C64-CPU
 ```
 Status-u32: 0 PC, 1 A, 2 X, 3 Y, 4 SP, 5 P, 6 Rasterzeile, 7 VIC-Zyklus, 8 Port $01, 9 IRQ, 10 NMI, 11 BA,
