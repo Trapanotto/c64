@@ -1,0 +1,7 @@
+[package]
+name = "c64-vic"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+c64-common = { path = "../common" }

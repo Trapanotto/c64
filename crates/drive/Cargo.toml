@@ -1,0 +1,8 @@
+[package]
+name = "c64-drive"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+c64-common = { path = "../common" }
+c64-cpu = { path = "../cpu" }

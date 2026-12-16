@@ -1,0 +1,4 @@
+node_modules/
+dist/
+public/c64.wasm
+public/roms/

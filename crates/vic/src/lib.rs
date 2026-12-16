@@ -1,0 +1,938 @@
+//! c64-vic: cycle-exact MOS 6569R3 (PAL VIC-II).
+//!
+//! Model (after the behaviour described in C. Bauer's VIC-II article):
+//! 312 lines x 63 cycles. Pixel group `c` (1..=63) of line `l` is framebuffer
+//! row `l`, columns `(c-1)*8 .. (c-1)*8+7`; the sprite X coordinate of a column
+//! is `(col + 404) % 504`, so group 1 starts at X = $194. The pixel output lags
+//! the bus by one cycle: group `c` is output at the start of tick `c+1` (group
+//! 63 of line `l` at tick 1 of line `l+1`; the frame completes there, still
+//! every 19656 ticks), so data from the g-access in phi1 of cycle 16 appears
+//! from X=$18 on during the following cycle, as on the 6569.
+//!
+//! Per cycle (phi1 / phi2):
+//! *  1..10  sprites 3..7: p-access+s-access / s-access+s-access
+//! * 11..14  refresh / -          * 15  refresh / c-access (bad line)
+//! * 16..54  g-access / c-access  * 55  g-access / -
+//! * 56,57   idle ($3FFF) / -     * 58..63 sprites 0..2
+//!
+//! Timing of CPU register writes (they happen after `tick()` of cycle N):
+//! all pixel-side effects are seen from the first pixel of group N, i.e.
+//! framebuffer column `(N-1)*8`, for the whole group: colour registers,
+//! $D011 ECM/BMM (pixel decoding), DEN/RSEL (border unit), $D016 MCM (decoding),
+//! CSEL (border compares) and XSCROLL (sequencer load point), sprite X/MC/
+//! expansion/priority. Fetch-side effects use the register values valid at the
+//! fetch: $D018 and ECM/BMM addressing and YSCROLL (bad-line condition) from
+//! cycle N+1 on. Consequences: the side border opens only when CSEL is cleared
+//! by a write in cycle 56 (X=$14F is in group 55 pixel 3, X=$158 in group 56
+//! pixel 4; 40-col left compare in group 16 pixel 4). Top/bottom border opens
+//! when RSEL is changed in the lines between the two compare values (e.g. $F9).
+//! Graphics data fetched in cycle N is loaded into the sequencer at pixel
+//! 4+XSCROLL of group N (40-column window = X $18). While the vertical border
+//! flip-flop is set the sequencer outputs background colour 0 and graphics
+//! never count as foreground (no sprite-background collisions).
+//!
+//! Exceptions to "takes effect next tick": raster compare ($D011 bit 7, $D012)
+//! and $D019/$D01A act immediately on `irq()`; a $D017 write in cycle 15 applies
+//! the sprite-crunch formula to MC; DEN set by a write during line $30 latches
+//! the bad-line enable immediately.
+#![forbid(unsafe_code)]
+
+use c64_common::{Snap, Snapper, VicMem};
+
+pub const FB_W: usize = 504;
+pub const FB_H: usize = 312;
+const LINES: u16 = 312;
+
+/// Sprite X coordinate of pixel 0 of each cycle (index 1..=63).
+static X0: [u16; 64] = {
+    let mut t = [0u16; 64];
+    let mut c = 1;
+    while c < 64 {
+        t[c] = (((c - 1) * 8 + 404) % 504) as u16;
+        c += 1;
+    }
+    t
+};
+
+/// Sprites whose DMA pulls BA low in a given cycle (window p-3 ..= p+1,
+/// p = cycle of the sprite's p-access).
+static SPR_BA: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut n = 0;
+    while n < 8 {
+        let p: i32 = if n < 3 { 58 + 2 * n } else { 1 + 2 * (n - 3) };
+        let mut k = -3;
+        while k <= 1 {
+            let mut c = p + k;
+            if c < 1 {
+                c += 63
+            }
+            if c > 63 {
+                c -= 63
+            }
+            t[c as usize] |= 1 << n;
+            k += 1;
+        }
+        n += 1;
+    }
+    t
+};
+
+pub struct Vic {
+    regs: [u8; 64],
+    line: u16,
+    cyc: u8,
+    cmp_line: u16,
+    irq_match: bool,
+    irq_flags: u8,
+    // video matrix / display logic
+    vc: u16,
+    vcbase: u16,
+    rc: u8,
+    vmli: u8,
+    display: bool,
+    bad: bool,
+    den_latch: bool,
+    vbuf: [u8; 64],
+    cbuf: [u8; 64],
+    refresh: u8,
+    ba_low: bool,
+    ba_cnt: u8,
+    // graphics pipeline
+    g_fetched: bool,
+    g_data: u8,
+    g_vm: u8,
+    g_col: u8,
+    lat_data: u8,
+    lat_vm: u8,
+    lat_col: u8,
+    gsr: u8,
+    gvm: u8,
+    gcol: u8,
+    gmcff: bool,
+    gpair: u8,
+    // border
+    main_ff: bool,
+    vert_ff: bool,
+    // sprites
+    sp_ptr: [u8; 8],
+    sp_mc: [u8; 8],
+    sp_mcbase: [u8; 8],
+    sp_dma: u8,
+    sp_disp: u8,
+    sp_yff: u8,
+    sp_sr: [u32; 8],
+    sp_cnt: [u8; 8],
+    sp_cur: [u8; 8],
+    sp_active: u8,
+    sp_xff: u8,
+    sp_mcff: u8,
+    coll_ss: u8,
+    coll_sb: u8,
+    // light pen
+    lpx: u8,
+    lpy: u8,
+    lp_low: bool,
+    lp_done: bool,
+    last_phi1: u8,
+    frame_ready: bool,
+    started: bool,
+    front: Vec<u8>,
+    back: Vec<u8>,
+}
+
+impl Default for Vic {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Vic {
+    fn blank() -> Self {
+        Vic {
+            regs: [0; 64],
+            line: LINES - 1,
+            cyc: 63,
+            cmp_line: LINES - 1,
+            irq_match: false,
+            irq_flags: 0,
+            vc: 0,
+            vcbase: 0,
+            rc: 0,
+            vmli: 0,
+            display: false,
+            bad: false,
+            den_latch: false,
+            vbuf: [0; 64],
+            cbuf: [0; 64],
+            refresh: 0xff,
+            ba_low: false,
+            ba_cnt: 0,
+            g_fetched: false,
+            g_data: 0,
+            g_vm: 0,
+            g_col: 0,
+            lat_data: 0,
+            lat_vm: 0,
+            lat_col: 0,
+            gsr: 0,
+            gvm: 0,
+            gcol: 0,
+            gmcff: false,
+            gpair: 0,
+            main_ff: true,
+            vert_ff: true,
+            sp_ptr: [0; 8],
+            sp_mc: [0; 8],
+            sp_mcbase: [0; 8],
+            sp_dma: 0,
+            sp_disp: 0,
+            sp_yff: 0xff,
+            sp_sr: [0; 8],
+            sp_cnt: [0; 8],
+            sp_cur: [0; 8],
+            sp_active: 0,
+            sp_xff: 0,
+            sp_mcff: 0,
+            coll_ss: 0,
+            coll_sb: 0,
+            lpx: 0,
+            lpy: 0,
+            lp_low: false,
+            lp_done: false,
+            last_phi1: 0xff,
+            frame_ready: false,
+            started: false,
+            front: Vec::new(),
+            back: Vec::new(),
+        }
+    }
+
+    pub fn new() -> Self {
+        let mut v = Self::blank();
+        v.front = vec![0; FB_W * FB_H];
+        v.back = vec![0; FB_W * FB_H];
+        v
+    }
+
+    pub fn reset(&mut self) {
+        let front = std::mem::take(&mut self.front);
+        let back = std::mem::take(&mut self.back);
+        *self = Self::blank();
+        self.front = front;
+        self.back = back;
+    }
+
+    #[inline]
+    pub fn ba(&self) -> bool {
+        !self.ba_low
+    }
+    #[inline]
+    pub fn irq(&self) -> bool {
+        self.irq_flags & self.regs[0x1a] & 0x0f != 0
+    }
+    pub fn raster(&self) -> u16 {
+        self.line
+    }
+    pub fn cycle(&self) -> u8 {
+        self.cyc
+    }
+    pub fn last_phi1(&self) -> u8 {
+        self.last_phi1
+    }
+    pub fn framebuffer(&self) -> &[u8] {
+        &self.front
+    }
+    pub fn take_frame(&mut self) -> bool {
+        std::mem::replace(&mut self.frame_ready, false)
+    }
+
+    /// Light pen input (true = line low). A falling edge latches the beam
+    /// position once per frame: LPX = X of pixel 0 of the current cycle / 2,
+    /// LPY = raster line, and sets IRQ bit 3.
+    pub fn set_lightpen(&mut self, low: bool) {
+        if low && !self.lp_low && !self.lp_done {
+            self.lp_done = true;
+            self.lpx = (X0[self.cyc.clamp(1, 63) as usize] >> 1) as u8;
+            self.lpy = self.line as u8;
+            self.irq_flags |= 8;
+        }
+        self.lp_low = low;
+    }
+
+    fn raster_cmp_value(&self) -> u16 {
+        self.regs[0x12] as u16 | ((self.regs[0x11] as u16 & 0x80) << 1)
+    }
+
+    fn update_raster_irq(&mut self) {
+        let m = self.cmp_line == self.raster_cmp_value();
+        if m && !self.irq_match {
+            self.irq_flags |= 1;
+        }
+        self.irq_match = m;
+    }
+
+    pub fn peek(&self, reg: u8) -> u8 {
+        let r = (reg & 0x3f) as usize;
+        match r {
+            0x11 => (self.regs[0x11] & 0x7f) | (((self.line >> 8) as u8) << 7),
+            0x12 => self.line as u8,
+            0x13 => self.lpx,
+            0x14 => self.lpy,
+            0x16 => self.regs[0x16] | 0xc0,
+            0x18 => self.regs[0x18] | 0x01,
+            0x19 => self.irq_flags | 0x70 | if self.irq() { 0x80 } else { 0 },
+            0x1a => self.regs[0x1a] | 0xf0,
+            0x1e => self.coll_ss,
+            0x1f => self.coll_sb,
+            0x20..=0x2e => self.regs[r] | 0xf0,
+            0x2f..=0x3f => 0xff,
+            _ => self.regs[r],
+        }
+    }
+
+    pub fn read(&mut self, reg: u8) -> u8 {
+        let v = self.peek(reg);
+        match reg & 0x3f {
+            0x1e => self.coll_ss = 0,
+            0x1f => self.coll_sb = 0,
+            _ => {}
+        }
+        v
+    }
+
+    pub fn write(&mut self, reg: u8, val: u8) {
+        let r = (reg & 0x3f) as usize;
+        match r {
+            0x11 => {
+                self.regs[r] = val;
+                if self.line == 0x30 && val & 0x10 != 0 {
+                    self.den_latch = true;
+                }
+                self.update_raster_irq();
+            }
+            0x12 => {
+                self.regs[r] = val;
+                self.update_raster_irq();
+            }
+            0x13 | 0x14 | 0x1e | 0x1f | 0x2f..=0x3f => {}
+            0x17 => {
+                if self.cyc == 15 {
+                    // sprite crunch: flip-flop reset and being set now
+                    let crunch = !self.sp_yff & !val;
+                    for n in 0..8 {
+                        if crunch & (1 << n) != 0 {
+                            let (b, m) = (self.sp_mcbase[n], self.sp_mc[n]);
+                            self.sp_mc[n] = (0x2a & (b & m)) | (0x15 & (b | m));
+                        }
+                    }
+                }
+                self.sp_yff |= !val;
+                self.regs[r] = val;
+            }
+            0x19 => self.irq_flags &= !val & 0x0f,
+            0x1a => self.regs[r] = val & 0x0f,
+            _ => self.regs[r] = val,
+        }
+    }
+
+    // ---------------------------------------------------------------- accesses
+
+    #[inline]
+    fn vm_base(&self) -> u16 {
+        ((self.regs[0x18] as u16) & 0xf0) << 6
+    }
+
+    #[inline]
+    fn idle_access<M: VicMem>(&mut self, mem: &mut M) {
+        self.last_phi1 = mem.vic_read(0x3fff);
+    }
+
+    #[inline]
+    fn c_access<M: VicMem>(&mut self, mem: &mut M) {
+        if self.bad {
+            let i = (self.vmli & 63) as usize;
+            if self.ba_cnt >= 4 {
+                self.vbuf[i] = mem.vic_read(self.vm_base() | self.vc);
+                self.cbuf[i] = mem.color_read(self.vc) & 0x0f;
+            } else {
+                // AEC still high: the CPU drives the bus
+                self.vbuf[i] = 0xff;
+                self.cbuf[i] = 0x0f;
+            }
+        }
+    }
+
+    #[inline]
+    fn g_access<M: VicMem>(&mut self, mem: &mut M) {
+        let r11 = self.regs[0x11];
+        let ecm = r11 & 0x40 != 0;
+        if self.display {
+            let i = (self.vmli & 63) as usize;
+            let vm = self.vbuf[i];
+            let mut a = if r11 & 0x20 != 0 {
+                ((self.regs[0x18] as u16 & 0x08) << 10) | (self.vc << 3) | self.rc as u16
+            } else {
+                ((self.regs[0x18] as u16 & 0x0e) << 10) | ((vm as u16) << 3) | self.rc as u16
+            };
+            if ecm {
+                a &= 0x39ff;
+            }
+            self.g_data = mem.vic_read(a);
+            self.g_vm = vm;
+            self.g_col = self.cbuf[i];
+            self.vc = (self.vc + 1) & 0x3ff;
+            self.vmli = (self.vmli + 1) & 63;
+        } else {
+            self.g_data = mem.vic_read(if ecm { 0x39ff } else { 0x3fff });
+            self.g_vm = 0;
+            self.g_col = 0;
+        }
+        self.last_phi1 = self.g_data;
+        self.g_fetched = true;
+    }
+
+    #[inline]
+    fn p_access<M: VicMem>(&mut self, mem: &mut M, n: usize) {
+        let v = mem.vic_read(self.vm_base() | 0x3f8 | n as u16);
+        self.sp_ptr[n] = v;
+        self.last_phi1 = v;
+    }
+
+    #[inline]
+    fn s_access<M: VicMem>(&mut self, mem: &mut M, n: usize, byte: u32, phi2: bool) {
+        if self.sp_dma & (1 << n) != 0 {
+            let d = if phi2 && self.ba_cnt < 4 {
+                0xff
+            } else {
+                mem.vic_read(((self.sp_ptr[n] as u16) << 6) | self.sp_mc[n] as u16)
+            };
+            if !phi2 {
+                self.last_phi1 = d;
+            }
+            let sh = 16 - 8 * byte;
+            self.sp_sr[n] = (self.sp_sr[n] & !(0xff << sh)) | ((d as u32) << sh);
+            self.sp_mc[n] = (self.sp_mc[n] + 1) & 63;
+        } else if !phi2 {
+            self.idle_access(mem);
+        }
+    }
+
+    fn sprite_dma_check(&mut self) {
+        let en = self.regs[0x15] & !self.sp_dma;
+        if en == 0 {
+            return;
+        }
+        let y = self.line as u8;
+        for n in 0..8 {
+            let b = 1u8 << n;
+            if en & b != 0 && self.regs[1 + 2 * n] == y {
+                self.sp_dma |= b;
+                self.sp_mcbase[n] = 0;
+                if self.regs[0x17] & b != 0 {
+                    self.sp_yff &= !b;
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------- tick
+
+    pub fn tick<M: VicMem>(&mut self, mem: &mut M) {
+        // Pixel output lags the bus by one cycle: tick N+1 first outputs pixel
+        // group N, using the state at the end of cycle N (incl. CPU writes of N).
+        if self.started {
+            self.render(self.cyc);
+            if self.cyc == 63 && self.line == LINES - 1 {
+                std::mem::swap(&mut self.front, &mut self.back);
+                self.frame_ready = true;
+            }
+        } else {
+            self.started = true;
+        }
+        if self.cyc >= 63 {
+            self.cyc = 1;
+            self.line = if self.line + 1 >= LINES { 0 } else { self.line + 1 };
+        } else {
+            self.cyc += 1;
+        }
+        let c = self.cyc;
+        let line = self.line;
+        if c == 1 {
+            if line == 0 {
+                self.vcbase = 0;
+                self.refresh = 0xff;
+                self.lp_done = false;
+                self.den_latch = false;
+            } else {
+                self.cmp_line = line;
+                self.update_raster_irq();
+            }
+        } else if c == 2 && line == 0 {
+            self.cmp_line = 0;
+            self.update_raster_irq();
+        }
+        let r11 = self.regs[0x11];
+        if line == 0x30 && r11 & 0x10 != 0 {
+            self.den_latch = true;
+        }
+        self.bad = self.den_latch && (0x30..=0xf7).contains(&line) && (line as u8 & 7) == r11 & 7;
+        if self.bad {
+            self.display = true;
+        }
+        self.g_fetched = false;
+
+        // first-phase bookkeeping
+        match c {
+            14 => {
+                self.vc = self.vcbase;
+                self.vmli = 0;
+                if self.bad {
+                    self.rc = 0;
+                }
+            }
+            16 => {
+                for n in 0..8 {
+                    let b = 1u8 << n;
+                    if self.sp_yff & b != 0 {
+                        self.sp_mcbase[n] = self.sp_mc[n];
+                    }
+                    if self.sp_dma & b != 0 && self.sp_mcbase[n] == 63 {
+                        self.sp_dma &= !b;
+                    }
+                }
+            }
+            55 => {
+                self.sp_yff ^= self.regs[0x17];
+                self.sprite_dma_check();
+            }
+            56 => self.sprite_dma_check(),
+            58 => {
+                let y = line as u8;
+                for n in 0..8 {
+                    let b = 1u8 << n;
+                    self.sp_mc[n] = self.sp_mcbase[n];
+                    if self.sp_dma & b != 0 {
+                        if self.regs[1 + 2 * n] == y {
+                            self.sp_disp |= b;
+                        }
+                    } else {
+                        self.sp_disp &= !b;
+                    }
+                }
+                if self.rc == 7 {
+                    self.vcbase = self.vc;
+                    if !self.bad {
+                        self.display = false;
+                    }
+                }
+                if self.display {
+                    self.rc = (self.rc + 1) & 7;
+                }
+            }
+            _ => {}
+        }
+
+        // BA for this cycle
+        let ba = (self.bad && (12..=54).contains(&c)) || self.sp_dma & SPR_BA[c as usize] != 0;
+        self.ba_low = ba;
+        self.ba_cnt = if ba { (self.ba_cnt + 1).min(8) } else { 0 };
+
+        // memory accesses
+        match c {
+            1..=10 => {
+                let n = ((c - 1) >> 1) as usize + 3;
+                if c & 1 == 1 {
+                    self.p_access(mem, n);
+                    self.s_access(mem, n, 0, true);
+                } else {
+                    self.s_access(mem, n, 1, false);
+                    self.s_access(mem, n, 2, true);
+                }
+            }
+            11..=15 => {
+                self.last_phi1 = mem.vic_read(0x3f00 | self.refresh as u16);
+                self.refresh = self.refresh.wrapping_sub(1);
+                if c == 15 {
+                    self.c_access(mem);
+                }
+            }
+            16..=54 => {
+                self.g_access(mem);
+                self.c_access(mem);
+            }
+            55 => self.g_access(mem),
+            56 | 57 => self.idle_access(mem),
+            _ => {
+                let n = ((c - 58) >> 1) as usize;
+                if c & 1 == 0 {
+                    self.p_access(mem, n);
+                    self.s_access(mem, n, 0, true);
+                } else {
+                    self.s_access(mem, n, 1, false);
+                    self.s_access(mem, n, 2, true);
+                }
+            }
+        }
+
+    }
+
+    // ------------------------------------------------------------------ pixels
+
+    /// Outputs pixel group `c` (columns (c-1)*8..) of row `self.line`.
+    fn render(&mut self, c: u8) {
+        let col0 = (c as usize - 1) * 8;
+        let base = self.line as usize * FB_W + col0;
+        let r11 = self.regs[0x11];
+        if c == 63 {
+            // vertical border unit, rules for "cycle 63"
+            let (top, bottom) = if r11 & 0x08 != 0 { (51, 251) } else { (55, 247) };
+            if self.line == bottom {
+                self.vert_ff = true;
+            } else if self.line == top && r11 & 0x10 != 0 {
+                self.vert_ff = false;
+            }
+        }
+        let r16 = self.regs[0x16];
+        let border = self.regs[0x20] & 15;
+        let csel = r16 & 8 != 0;
+        let lp = (if csel { 124usize } else { 131 }).wrapping_sub(col0);
+        let rp = (if csel { 444usize } else { 435 }).wrapping_sub(col0);
+        let load_p = ((r16 + 4) & 7) as usize;
+
+        // sprites whose X matches inside this cycle
+        let mut start = [8u8; 8];
+        let mut work = self.sp_active;
+        let cand = self.sp_disp & !self.sp_active;
+        if cand != 0 {
+            let x0 = X0[c as usize];
+            let msb = self.regs[0x10];
+            for n in 0..8 {
+                if cand & (1 << n) != 0 {
+                    let x = self.regs[2 * n] as u16 | (((msb >> n) as u16 & 1) << 8);
+                    if x < 504 {
+                        let off = (x + 504 - x0) % 504;
+                        if off < 8 {
+                            start[n] = off as u8;
+                            work |= 1 << n;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut gsr = self.gsr;
+        let mut gmcff = self.gmcff;
+        let mut gpair = self.gpair;
+
+        if self.main_ff && lp >= 8 && rp >= 8 && work == 0 {
+            // fast path: whole cycle in the border, no sprite pixels
+            self.back[base..base + 8].fill(border);
+            for p in 0..8 {
+                if p == 4 {
+                    self.latch();
+                }
+                if p == load_p {
+                    gsr = self.lat_data;
+                    self.gvm = self.lat_vm;
+                    self.gcol = self.lat_col;
+                    gmcff = false;
+                }
+                if !gmcff {
+                    gpair = gsr >> 6;
+                }
+                gsr <<= 1;
+                gmcff = !gmcff;
+            }
+            self.gsr = gsr;
+            self.gmcff = gmcff;
+            self.gpair = gpair;
+            return;
+        }
+
+        let mode = ((r11 >> 4) & 6) | ((r16 >> 4) & 1);
+        let bg = [
+            self.regs[0x21] & 15,
+            self.regs[0x22] & 15,
+            self.regs[0x23] & 15,
+            self.regs[0x24] & 15,
+        ];
+        let line = self.line;
+        let (top, bottom) = if r11 & 8 != 0 { (51, 251) } else { (55, 247) };
+        let den = r11 & 0x10 != 0;
+        let mut main = self.main_ff;
+        let mut vert = self.vert_ff;
+        let prio = self.regs[0x1b];
+        let smc = self.regs[0x1c];
+        let sxe = self.regs[0x1d];
+
+        let mut outbuf = [0u8; 8];
+        for (p, out_px) in outbuf.iter_mut().enumerate() {
+            if p == 4 {
+                self.latch();
+            }
+            if p == load_p {
+                gsr = self.lat_data;
+                self.gvm = self.lat_vm;
+                self.gcol = self.lat_col;
+                gmcff = false;
+            }
+            if !gmcff {
+                gpair = gsr >> 6;
+            }
+            let gbit = gsr & 0x80 != 0;
+            gsr <<= 1;
+            gmcff = !gmcff;
+
+            if p == rp {
+                main = true;
+            }
+            if p == lp {
+                if line == bottom {
+                    vert = true;
+                } else if line == top && den {
+                    vert = false;
+                }
+                if !vert {
+                    main = false;
+                }
+            }
+
+            let (gvm, gcol) = (self.gvm, self.gcol);
+            let (mut out, fg) = if vert {
+                (bg[0], false)
+            } else {
+                match mode {
+                    0 => {
+                        if gbit {
+                            (gcol, true)
+                        } else {
+                            (bg[0], false)
+                        }
+                    }
+                    1 => {
+                        if gcol & 8 != 0 {
+                            let col = match gpair {
+                                0 => bg[0],
+                                1 => bg[1],
+                                2 => bg[2],
+                                _ => gcol & 7,
+                            };
+                            (col, gpair >= 2)
+                        } else if gbit {
+                            (gcol & 7, true)
+                        } else {
+                            (bg[0], false)
+                        }
+                    }
+                    2 => {
+                        if gbit {
+                            (gvm >> 4, true)
+                        } else {
+                            (gvm & 15, false)
+                        }
+                    }
+                    3 => {
+                        let col = match gpair {
+                            0 => bg[0],
+                            1 => gvm >> 4,
+                            2 => gvm & 15,
+                            _ => gcol,
+                        };
+                        (col, gpair >= 2)
+                    }
+                    4 => {
+                        if gbit {
+                            (gcol, true)
+                        } else {
+                            (bg[(gvm >> 6) as usize], false)
+                        }
+                    }
+                    5 => (0, if gcol & 8 != 0 { gpair >= 2 } else { gbit }),
+                    6 => (0, gbit),
+                    _ => (0, gpair >= 2),
+                }
+            };
+
+            if work != 0 {
+                let mut seen = 0u8;
+                let mut first = 0usize;
+                let mut fcode = 0u8;
+                let mut w = work;
+                while w != 0 {
+                    let n = w.trailing_zeros() as usize;
+                    let b = 1u8 << n;
+                    w &= w - 1;
+                    if self.sp_active & b == 0 {
+                        if start[n] as usize != p {
+                            continue;
+                        }
+                        self.sp_active |= b;
+                        self.sp_cnt[n] = 24;
+                        self.sp_xff &= !b;
+                        self.sp_mcff &= !b;
+                        self.sp_cur[n] = ((self.sp_sr[n] >> 22) & 3) as u8;
+                    }
+                    let sr = self.sp_sr[n];
+                    let code = if smc & b != 0 { self.sp_cur[n] } else { ((sr >> 22) & 2) as u8 };
+                    if code != 0 {
+                        if seen == 0 {
+                            first = n;
+                            fcode = code;
+                        }
+                        seen |= b;
+                    }
+                    let clock = if sxe & b != 0 {
+                        self.sp_xff ^= b;
+                        self.sp_xff & b == 0
+                    } else {
+                        true
+                    };
+                    if clock {
+                        let sr = (sr << 1) & 0xff_ffff;
+                        self.sp_sr[n] = sr;
+                        self.sp_mcff ^= b;
+                        if self.sp_mcff & b == 0 {
+                            self.sp_cur[n] = ((sr >> 22) & 3) as u8;
+                        }
+                        self.sp_cnt[n] -= 1;
+                        if self.sp_cnt[n] == 0 {
+                            self.sp_active &= !b;
+                            work &= !b;
+                        }
+                    }
+                }
+                if seen != 0 {
+                    if seen & (seen - 1) != 0 {
+                        if self.coll_ss == 0 {
+                            self.irq_flags |= 4;
+                        }
+                        self.coll_ss |= seen;
+                    }
+                    if fg {
+                        if self.coll_sb == 0 {
+                            self.irq_flags |= 2;
+                        }
+                        self.coll_sb |= seen;
+                    }
+                    if !(fg && prio & (1 << first) != 0) {
+                        out = match fcode {
+                            1 => self.regs[0x25],
+                            2 => self.regs[0x27 + first],
+                            _ => self.regs[0x26],
+                        } & 15;
+                    }
+                }
+            }
+            *out_px = if main { border } else { out };
+        }
+        self.back[base..base + 8].copy_from_slice(&outbuf);
+        self.gsr = gsr;
+        self.gmcff = gmcff;
+        self.gpair = gpair;
+        self.main_ff = main;
+        self.vert_ff = vert;
+    }
+
+    #[inline]
+    fn latch(&mut self) {
+        if self.g_fetched {
+            self.lat_data = self.g_data;
+            self.lat_vm = self.g_vm;
+            self.lat_col = self.g_col;
+        } else {
+            self.lat_data = 0;
+            self.lat_vm = 0;
+            self.lat_col = 0;
+        }
+    }
+}
+
+impl Snap for Vic {
+    fn snap(&mut self, s: &mut Snapper) {
+        let mut version = 2u8;
+        version.snap(s);
+        if s.is_loading() && version != 2 {
+            s.fail(c64_common::SnapError::BadData);
+            return;
+        }
+        self.regs.snap(s);
+        self.line.snap(s);
+        self.cyc.snap(s);
+        self.cmp_line.snap(s);
+        self.irq_match.snap(s);
+        self.irq_flags.snap(s);
+        self.vc.snap(s);
+        self.vcbase.snap(s);
+        self.rc.snap(s);
+        self.vmli.snap(s);
+        self.display.snap(s);
+        self.bad.snap(s);
+        self.den_latch.snap(s);
+        self.vbuf.snap(s);
+        self.cbuf.snap(s);
+        self.refresh.snap(s);
+        self.ba_low.snap(s);
+        self.ba_cnt.snap(s);
+        self.g_fetched.snap(s);
+        self.g_data.snap(s);
+        self.g_vm.snap(s);
+        self.g_col.snap(s);
+        self.lat_data.snap(s);
+        self.lat_vm.snap(s);
+        self.lat_col.snap(s);
+        self.gsr.snap(s);
+        self.gvm.snap(s);
+        self.gcol.snap(s);
+        self.gmcff.snap(s);
+        self.gpair.snap(s);
+        self.main_ff.snap(s);
+        self.vert_ff.snap(s);
+        self.sp_ptr.snap(s);
+        self.sp_mc.snap(s);
+        self.sp_mcbase.snap(s);
+        self.sp_dma.snap(s);
+        self.sp_disp.snap(s);
+        self.sp_yff.snap(s);
+        self.sp_sr.snap(s);
+        self.sp_cnt.snap(s);
+        self.sp_cur.snap(s);
+        self.sp_active.snap(s);
+        self.sp_xff.snap(s);
+        self.sp_mcff.snap(s);
+        self.coll_ss.snap(s);
+        self.coll_sb.snap(s);
+        self.lpx.snap(s);
+        self.lpy.snap(s);
+        self.lp_low.snap(s);
+        self.lp_done.snap(s);
+        self.last_phi1.snap(s);
+        self.frame_ready.snap(s);
+        self.started.snap(s);
+        if s.is_loading() {
+            // keep invariants even for corrupt input
+            self.line %= LINES;
+            self.cmp_line %= LINES;
+            self.cyc = self.cyc.clamp(1, 63);
+            self.vc &= 0x3ff;
+            self.vcbase &= 0x3ff;
+            self.rc &= 7;
+            self.vmli &= 63;
+            self.irq_flags &= 0x0f;
+            self.regs[0x1a] &= 0x0f;
+            for n in 0..8 {
+                self.sp_mc[n] &= 63;
+                self.sp_mcbase[n] &= 63;
+                self.sp_sr[n] &= 0xff_ffff;
+                self.sp_cnt[n] = self.sp_cnt[n].min(24);
+                if self.sp_cnt[n] == 0 {
+                    self.sp_active &= !(1 << n);
+                }
+            }
+            self.gpair &= 3;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,6 @@
+[package]
+name = "c64-media"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

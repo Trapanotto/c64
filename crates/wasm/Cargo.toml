@@ -1,0 +1,10 @@
+[package]
+name = "c64-wasm"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+c64-machine = { path = "../machine" }

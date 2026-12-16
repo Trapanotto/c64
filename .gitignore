@@ -1,0 +1,8 @@
+target/
+node_modules/
+dist/
+web/public/c64.wasm
+web/public/roms/
+roms/user/
+testdata/cpu/*.json
+.claude/

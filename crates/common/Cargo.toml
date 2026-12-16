@@ -1,0 +1,6 @@
+[package]
+name = "c64-common"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

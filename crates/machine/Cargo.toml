@@ -1,0 +1,13 @@
+[package]
+name = "c64-machine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+c64-common = { path = "../common" }
+c64-cpu = { path = "../cpu" }
+c64-vic = { path = "../vic" }
+c64-cia = { path = "../cia" }
+c64-sid = { path = "../sid" }
+c64-drive = { path = "../drive" }
+c64-media = { path = "../media" }
