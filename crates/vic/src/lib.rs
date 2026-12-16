@@ -132,6 +132,7 @@ pub struct Vic {
     coll_sb: u8,
     coll_ss_pend: u8,
     coll_sb_pend: u8,
+    coll_clr: u8,
     // light pen
     lpx: u8,
     lpy: u8,
@@ -212,6 +213,7 @@ impl Vic {
             coll_sb: 0,
             coll_ss_pend: 0,
             coll_sb_pend: 0,
+            coll_clr: 0,
             lpx: 0,
             lpy: 0,
             lp_low: false,
@@ -322,8 +324,18 @@ impl Vic {
     pub fn read(&mut self, reg: u8) -> u8 {
         let v = self.peek(reg);
         match reg & 0x3f {
-            0x1e => self.coll_ss = 0,
-            0x1f => self.coll_sb = 0,
+            // reading clears the register including all collisions up to the
+            // end of the next pixel group (spritevssprite)
+            0x1e => {
+                self.coll_ss = 0;
+                self.coll_ss_pend = 0;
+                self.coll_clr |= 1;
+            }
+            0x1f => {
+                self.coll_sb = 0;
+                self.coll_sb_pend = 0;
+                self.coll_clr |= 2;
+            }
             _ => {}
         }
         v
@@ -751,6 +763,7 @@ impl Vic {
 
         if self.main_ff && lp >= 8 && rp >= 8 && work == 0 && !in_group {
             // fast path: whole cycle in the border, no sprite pixels
+            self.coll_clr = 0;
             self.back[base..base + 8].fill(border);
             self.last_codes = [0x20; 8];
             for p in 0..8 {
@@ -972,8 +985,12 @@ impl Vic {
                     if p < 4 {
                         self.add_collisions(ss, sb);
                     } else {
-                        self.coll_ss_pend |= ss;
-                        self.coll_sb_pend |= sb;
+                        if self.coll_clr & 1 == 0 {
+                            self.coll_ss_pend |= ss;
+                        }
+                        if self.coll_clr & 2 == 0 {
+                            self.coll_sb_pend |= sb;
+                        }
                     }
                     if !(fg && prio & (1 << first) != 0) {
                         out = match fcode {
@@ -995,9 +1012,12 @@ impl Vic {
         self.gpair = gpair;
         self.main_ff = main;
         self.vert_ff = vert;
+        self.coll_clr = 0;
     }
 
     fn add_collisions(&mut self, ss: u8, sb: u8) {
+        let ss = if self.coll_clr & 1 != 0 { 0 } else { ss };
+        let sb = if self.coll_clr & 2 != 0 { 0 } else { sb };
         if ss != 0 {
             if self.coll_ss == 0 {
                 self.irq_flags |= 4;
@@ -1082,6 +1102,7 @@ impl Snap for Vic {
         self.coll_sb.snap(s);
         self.coll_ss_pend.snap(s);
         self.coll_sb_pend.snap(s);
+        self.coll_clr.snap(s);
         self.lpx.snap(s);
         self.lpy.snap(s);
         self.lp_low.snap(s);
