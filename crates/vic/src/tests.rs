@@ -728,7 +728,9 @@ fn bench_ns_per_tick() {
     println!("ns/tick: text+8 sprites {with_sprites:.1}, text {text:.1}, blank {blank:.1}");
 }
 
-/// A write in cycle N is visible from framebuffer column (N-1)*8 on.
+/// A colour register write in cycle N is visible from framebuffer column
+/// (N-1)*8-3 on, i.e. from pixel 5 of the previous group (VICE tests
+/// colorsplit, greydot, spritesplit: the old rule "(N-1)*8" was 3 pixels late).
 #[test]
 fn colour_write_position() {
     let (mut v, mut m) = text_setup();
@@ -752,17 +754,16 @@ fn colour_write_position() {
             break;
         }
     }
-    assert_eq!(px(&v, 30, 151), BORDER);
-    assert_eq!(px(&v, 30, 152), 2);
-    assert_eq!(px(&v, 30, 311), 2);
-    assert_eq!(px(&v, 30, 312), BORDER);
+    assert_eq!(px(&v, 30, 148), BORDER);
+    assert_eq!(px(&v, 30, 149), 2);
+    assert_eq!(px(&v, 30, 308), 2);
+    assert_eq!(px(&v, 30, 309), BORDER);
     // char pixels of '1' ($81) at 228/235; background at 229..234
-    assert_eq!(px(&v, 100, 231), BG);
-    assert_eq!(px(&v, 100, 232), 5);
+    assert_eq!(px(&v, 100, 228), 1);
+    assert_eq!(px(&v, 100, 229), 5);
     assert_eq!(px(&v, 100, 234), 5);
     assert_eq!(px(&v, 100, 235), 1);
-    assert_eq!(px(&v, 100, 239), 5);
-    assert_eq!(px(&v, 100, 240), BG);
+    assert_eq!(px(&v, 100, 237), BG);
 }
 
 /// Sprite crossing the line end inside an opened side border.

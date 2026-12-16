@@ -135,6 +135,8 @@ pub struct Vic {
     lp_low: bool,
     lp_done: bool,
     last_phi1: u8,
+    last_codes: [u8; 8],
+    last_base: u32,
     frame_ready: bool,
     started: bool,
     front: Vec<u8>,
@@ -201,6 +203,8 @@ impl Vic {
             lp_low: false,
             lp_done: false,
             last_phi1: 0xff,
+            last_codes: [0x20; 8],
+            last_base: 0,
             frame_ready: false,
             started: false,
             front: Vec::new(),
@@ -331,8 +335,29 @@ impl Vic {
                 self.regs[r] = val;
             }
             0x19 => self.irq_flags &= !val & 0x0f,
+            0x20..=0x2e => {
+                self.regs[r] = val;
+                self.recolour(r as u8, val);
+            }
             0x1a => self.regs[r] = val & 0x0f,
             _ => self.regs[r] = val,
+        }
+    }
+
+    /// A colour register written in cycle N takes effect at pixel 5 of group
+    /// N-1, which has already been output: patch its pixels 5..7 that show
+    /// this register.
+    fn recolour(&mut self, r: u8, val: u8) {
+        if !self.started {
+            return;
+        }
+        let base = self.last_base as usize;
+        // group 63 of the last line has already been moved to the front buffer
+        let buf = if base == (FB_H - 1) * FB_W + 62 * 8 { &mut self.front } else { &mut self.back };
+        for p in 5..8 {
+            if self.last_codes[p] == r {
+                buf[base + p] = val & 15;
+            }
         }
     }
 
@@ -583,6 +608,7 @@ impl Vic {
     fn render(&mut self, c: u8) {
         let col0 = (c as usize - 1) * 8;
         let base = self.line as usize * FB_W + col0;
+        self.last_base = base as u32;
         let r11 = self.regs[0x11];
         if c == 63 {
             // vertical border unit, rules for "cycle 63"
@@ -628,6 +654,7 @@ impl Vic {
         if self.main_ff && lp >= 8 && rp >= 8 && work == 0 {
             // fast path: whole cycle in the border, no sprite pixels
             self.back[base..base + 8].fill(border);
+            self.last_codes = [0x20; 8];
             for p in 0..8 {
                 if p == 4 {
                     self.latch();
@@ -651,12 +678,9 @@ impl Vic {
         }
 
         let mode = ((r11 >> 4) & 6) | ((r16 >> 4) & 1);
-        let bg = [
-            self.regs[0x21] & 15,
-            self.regs[0x22] & 15,
-            self.regs[0x23] & 15,
-            self.regs[0x24] & 15,
-        ];
+        // colour codes: < 16 literal colour, otherwise a colour register (resolved below)
+        const BG: [u8; 4] = [0x21, 0x22, 0x23, 0x24];
+        let bg = BG;
         let line = self.line;
         let (top, bottom) = if r11 & 8 != 0 { (51, 251) } else { (55, 247) };
         let den = r11 & 0x10 != 0;
@@ -817,16 +841,19 @@ impl Vic {
                     }
                     if !(fg && prio & (1 << first) != 0) {
                         out = match fcode {
-                            1 => self.regs[0x25],
-                            2 => self.regs[0x27 + first],
-                            _ => self.regs[0x26],
-                        } & 15;
+                            1 => 0x25,
+                            2 => 0x27 + first as u8,
+                            _ => 0x26,
+                        };
                     }
                 }
             }
-            *out_px = if main { border } else { out };
+            *out_px = if main { 0x20 } else { out };
         }
-        self.back[base..base + 8].copy_from_slice(&outbuf);
+        self.last_codes = outbuf;
+        for (d, &c) in self.back[base..base + 8].iter_mut().zip(outbuf.iter()) {
+            *d = if c < 16 { c } else { self.regs[c as usize] & 15 };
+        }
         self.gsr = gsr;
         self.gmcff = gmcff;
         self.gpair = gpair;
@@ -850,9 +877,9 @@ impl Vic {
 
 impl Snap for Vic {
     fn snap(&mut self, s: &mut Snapper) {
-        let mut version = 2u8;
+        let mut version = 3u8;
         version.snap(s);
-        if s.is_loading() && version != 2 {
+        if s.is_loading() && version != 3 {
             s.fail(c64_common::SnapError::BadData);
             return;
         }
@@ -907,6 +934,8 @@ impl Snap for Vic {
         self.lp_low.snap(s);
         self.lp_done.snap(s);
         self.last_phi1.snap(s);
+        self.last_codes.snap(s);
+        self.last_base.snap(s);
         self.frame_ready.snap(s);
         self.started.snap(s);
         if s.is_loading() {
@@ -930,6 +959,12 @@ impl Snap for Vic {
                 }
             }
             self.gpair &= 3;
+            self.last_base = self.last_base.min((FB_W * FB_H - 8) as u32);
+            for c in self.last_codes.iter_mut() {
+                if *c >= 16 && !(0x20..=0x2e).contains(c) {
+                    *c = 0x20;
+                }
+            }
         }
     }
 }
