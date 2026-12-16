@@ -110,6 +110,10 @@ impl Drive {
 }
 ```
 Geräteadresse 8. Echte GCR-Bitströme, Bitraten je Zone, Byte-Ready über SO, VIA 6522 x2 zyklengenau.
+Speicher: RAM bei A11=A12=0 (gespiegelt bis $7FFF), VIA1 $1800/VIA2 $1C00 mit Spiegeln, sonst offener Bus
+(letzter Datenbuswert); `drive::decode(addr)` liefert den Bereich. Schrittmotor: Kopf folgt der Spulenphase
+mit `drive::STEP_CYCLES` Verzögerung je Halbspur. D64 wird wie in VICE in GCR gewandelt (Lücken, Spurversatz,
+Fehlercodes).
 
 ## c64-media (ohne Abhängigkeiten)
 ```rust
