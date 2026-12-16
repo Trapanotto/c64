@@ -168,9 +168,7 @@ impl Voice {
         }
         match self.state {
             0 => {
-                if self.env != 0xff {
-                    self.env += 1;
-                }
+                self.env = self.env.wrapping_add(1);
                 if self.env == 0xff {
                     self.state = 1;
                     self.update_rate();
@@ -178,19 +176,11 @@ impl Voice {
             }
             1 => {
                 if self.env != (self.sr >> 4) * 17 {
-                    if self.env == 0 {
-                        self.hold_zero = true;
-                        return;
-                    }
-                    self.env -= 1;
+                    self.env = self.env.wrapping_sub(1);
                 }
             }
             _ => {
-                if self.env == 0 {
-                    self.hold_zero = true;
-                    return;
-                }
-                self.env -= 1;
+                self.env = self.env.wrapping_sub(1);
             }
         }
         match self.env {
@@ -712,6 +702,10 @@ impl Sid {
             0x18 => self.mode_vol = val,
             _ => {}
         }
+    }
+
+    pub fn debug_shift(&self, v: usize) -> u32 {
+        self.v[v].shift
     }
 
     pub fn set_paddles(&mut self, x: u8, y: u8) {
