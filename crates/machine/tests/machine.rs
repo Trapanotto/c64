@@ -256,3 +256,23 @@ fn state_loads_at_every_cycle() {
         }
     }
 }
+
+/// Viele Spiele lesen den Joystick, waehrend der Port auf Ausgang steht ($FF schreiben, dann lesen).
+#[test]
+fn joystick_is_visible_on_output_pins() {
+    let mut c = bare(&[
+        0xa9, 0x37, 0x85, 0x01, 0xa9, 0x2f, 0x85, 0x00, // Port
+        0xa9, 0xff, 0x8d, 0x02, 0xdc, 0x8d, 0x00, 0xdc, 0xa9, 0x00, 0x8d, 0x03, 0xdc, // PA Ausgang, PB Eingang
+        0xad, 0x00, 0xdc, 0x85, 0x10, 0xad, 0x01, 0xdc, 0x85, 0x11, 0x4c, 0x15, 0xe0,
+    ]);
+    for bits in [0u8, 1, 2, 4, 8, 16, 9] {
+        c.joystick(2, bits);
+        c.joystick(1, 0);
+        c.run_cycles(200);
+        assert_eq!((c.sys.ram[0x10], c.sys.ram[0x11]), (!bits, 0xff), "Port 2, {bits}");
+        c.joystick(2, 0);
+        c.joystick(1, bits);
+        c.run_cycles(200);
+        assert_eq!((c.sys.ram[0x10], c.sys.ram[0x11]), (0xff, !bits), "Port 1, {bits}");
+    }
+}
