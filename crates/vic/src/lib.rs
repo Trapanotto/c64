@@ -775,9 +775,7 @@ impl Vic {
                     self.latch();
                 }
                 if p == load_p {
-                    gsr = self.lat_data;
-                    self.gvm = self.lat_vm;
-                    self.gcol = self.lat_col;
+                    self.load_seq(&mut gsr, self.vblank);
                     gmcff = false;
                 }
                 if !gmcff {
@@ -849,22 +847,6 @@ impl Vic {
                     }
                 }
             }
-            if p == 4 {
-                self.latch();
-            }
-            if p == load_p {
-                gsr = self.lat_data;
-                self.gvm = self.lat_vm;
-                self.gcol = self.lat_col;
-                gmcff = false;
-            }
-            if !gmcff {
-                gpair = gsr >> 6;
-            }
-            let gbit = gsr & 0x80 != 0;
-            gsr <<= 1;
-            gmcff = !gmcff;
-
             if p == rp {
                 main = true;
             }
@@ -882,10 +864,24 @@ impl Vic {
                 vblank = vert;
             }
 
+            if p == 4 {
+                self.latch();
+            }
+            if p == load_p {
+                self.load_seq(&mut gsr, vblank);
+                gmcff = false;
+            }
+            if !gmcff {
+                gpair = gsr >> 6;
+            }
+            let gbit = gsr & 0x80 != 0;
+            gsr <<= 1;
+            gmcff = !gmcff;
+
+            // in the vertical border the sequencer gets no pixel data
             let (gvm, gcol) = (self.gvm, self.gcol);
-            let (mut out, fg) = if vblank {
-                (bg[0], false)
-            } else {
+            let (gbit, gpair) = if vblank { (false, 0) } else { (gbit, gpair) };
+            let (mut out, fg) = {
                 match mode {
                     0 => {
                         if gbit {
@@ -1041,6 +1037,19 @@ impl Vic {
         }
     }
 
+    /// Sequencer load: in the vertical border nothing is loaded (the shift
+    /// register runs empty, the colour data stays: border-bm-idle).
+    #[inline]
+    fn load_seq(&mut self, gsr: &mut u8, vblank: bool) {
+        if vblank {
+            *gsr = 0;
+        } else {
+            *gsr = self.lat_data;
+            self.gvm = self.lat_vm;
+            self.gcol = self.lat_col;
+        }
+    }
+
     #[inline]
     fn latch(&mut self) {
         if self.g_fetched {
@@ -1048,9 +1057,8 @@ impl Vic {
             self.lat_vm = self.g_vm;
             self.lat_col = self.g_col;
         } else {
+            // no g-access: no pixel data, the colour data stays (border-bm-idle)
             self.lat_data = 0;
-            self.lat_vm = 0;
-            self.lat_col = 0;
         }
     }
 }
