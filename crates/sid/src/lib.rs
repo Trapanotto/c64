@@ -27,7 +27,7 @@ const RATE_PERIOD: [u16; 16] = [
 const NOISE_DELAY: u32 = 2;
 
 /// Cycles the test bit must be held before the noise register is fully reset to ones.
-const TEST_RESET_CYCLES: u32 = 1 << 20;
+const TEST_RESET_CYCLES: u32 = 1 << 16;
 
 /// Cycles between a gate write and the envelope generator reacting.
 const ENV_GATE_DELAY: u8 = 4;
@@ -566,9 +566,6 @@ impl Sid {
                 v.acc = 0;
                 if v.test_cnt < TEST_RESET_CYCLES {
                     v.test_cnt += 1;
-                    if v.test_cnt == TEST_RESET_CYCLES {
-                        v.shift = 0x7f_ffff;
-                    }
                 }
             } else {
                 if v.msb_pull {
@@ -607,6 +604,10 @@ impl Sid {
             let v = &mut self.v[i];
             let w = v.wave_out(msb[(i + 2) % 3], m8580, cyc, ttl);
             v.wave = w;
+            if v.ctrl & 8 != 0 && v.test_cnt >= TEST_RESET_CYCLES {
+                // test held long enough: the reset dominates write-back
+                v.shift = 0x7f_ffff;
+            }
             let s = (w as i32 - 2048) as f32 * v.env as f32 * VSCALE;
             if self.filt >> i & 1 != 0 {
                 fin += s;
@@ -752,10 +753,6 @@ impl Sid {
             0 => v.env,
             n => v.env_d[n - 1],
         }
-    }
-
-    pub fn debug_shift(&self, v: usize) -> u32 {
-        self.v[v].shift
     }
 
     pub fn set_paddles(&mut self, x: u8, y: u8) {
@@ -974,7 +971,7 @@ mod tests {
 
     #[test]
     fn noise_lfsr_period_and_start() {
-        let start = 0x7f_fff8u32;
+        let start = 0x7f_fffeu32;
         let mut x = start;
         let mut n = 0u32;
         loop {
@@ -988,25 +985,33 @@ mod tests {
         assert_eq!(n, (1 << 23) - 1);
 
         let mut s = Sid::new(SidModel::Mos8580, R44);
-        // start value: bits 22,20,16,13,11,7,4,0 of 0x7ffff8 = 1111_1110
+        // power-up value: only register bit 0 clear, so output taps (0,2,5,9,11,14,18,20) = 1111_1110
         voice(&mut s, 2, 0x1000, 0, 0x80, 0, 0xf0);
         s.tick();
         assert_eq!(s.peek(0x1b), 0xfe);
-        // clocked on accumulator bit 19 rising: every 256 ticks at 0x1000
+        // clocked (after a short pipeline delay) when accumulator bit 19 rises
         let mut refs = start;
         for k in 0..2000 {
-            run(&mut s, 256);
+            let before = s.v[2].shift;
+            let mut guard = 0;
+            while s.v[2].shift == before {
+                s.tick();
+                guard += 1;
+                assert!(guard < 600, "no shift");
+            }
             refs = noise_next(refs);
-            let bit = |b: u32| ((refs >> b) & 1) as u8;
-            let want = bit(22) << 7 | bit(20) << 6 | bit(16) << 5 | bit(13) << 4 | bit(11) << 3 | bit(7) << 2 | bit(4) << 1 | bit(0);
-            assert_eq!(s.peek(0x1b), want, "step {k}");
+            assert_eq!(s.v[2].shift, refs, "step {k}");
+            assert_eq!(s.peek(0x1b) as u32, noise_bits(refs), "step {k}");
         }
-        // test bit resets the register
+        // releasing the test bit clocks once with input = NOT bit 17
         s.write(0x12, 0x88);
+        let before = s.v[2].shift;
         s.write(0x12, 0x80);
-        assert_eq!(s.v[2].shift, start);
-        s.tick();
-        assert_eq!(s.peek(0x1b), 0xfe);
+        assert_eq!(s.v[2].shift, ((before << 1) & 0x7f_ffff) | (!(before >> 17) & 1));
+        // holding test long enough resets the register to all ones
+        s.write(0x12, 0x88);
+        run(&mut s, TEST_RESET_CYCLES as usize + 10);
+        assert_eq!(s.v[2].shift, 0x7f_ffff);
     }
 
     #[test]
@@ -1047,11 +1052,13 @@ mod tests {
         voice(&mut s, 1, 0x0200, 0, 0x01, 0, 0xf0);
         let mut diff = 0;
         for _ in 0..100_000 {
-            s.tick();
+            // 8580: the waveform selector sees the accumulator one cycle late
             let a = s.v[2].acc;
+            s.tick();
             let src = s.v[1].acc & 0x80_0000 != 0;
             let plain = ((a >> 11) & 0xfff) as u16 ^ if a & 0x80_0000 != 0 { 0xfff } else { 0 };
-            let want = if src { plain ^ 0xfff } else { plain };
+            // ring modulation inverts the triangle while the source MSB is LOW (VICE ringmod test)
+            let want = if src { plain } else { plain ^ 0xfff };
             assert_eq!(s.v[2].wave, want);
             assert_eq!(s.peek(0x1b), (want >> 4) as u8);
             if want != plain {
@@ -1071,7 +1078,7 @@ mod tests {
         voice(&mut s, 2, 0x0100, 0, 0x20, 0, 0xf0);
         run(&mut s, 1000);
         assert_eq!(s.read(0x1b), (s.v[2].acc >> 16) as u8);
-        assert_eq!(s.read(0x1b), 0x00 + ((1000u32 * 0x100) >> 16) as u8);
+        assert_eq!(s.read(0x1b), ((0x55_5555u32 + 1000u32 * 0x100) >> 16) as u8);
         // write-only registers return the decaying bus value
         s.write(0x00, 0x5a);
         assert_eq!(s.read(0x00), 0x5a);
