@@ -23,6 +23,12 @@ const RATE_PERIOD: [u16; 16] = [
     9, 32, 63, 95, 149, 220, 267, 313, 392, 977, 1954, 3126, 3907, 11720, 19532, 31251,
 ];
 
+/// Cycles between accumulator bit 19 rising and the noise register shifting.
+const NOISE_DELAY: u32 = 2;
+
+/// Cycles the test bit must be held before the noise register is fully reset to ones.
+const TEST_RESET_CYCLES: u32 = 1 << 20;
+
 const NA: usize = 96; // stage A taps (at 985 kHz)
 const DEC: u8 = 8; // stage A decimation
 const NB: usize = 128; // stage B taps (at 123 kHz)
@@ -30,6 +36,32 @@ const PH: usize = 128; // stage B phases
 const ONE: i64 = 1 << 32;
 const FA: f64 = CLOCK_HZ / DEC as f64; // 123156 Hz
 const VSCALE: f32 = 1.0 / (2048.0 * 255.0) / 3.0;
+
+/// Register bits that drive waveform output bits 7..0 (LSB first): 0, 2, 5, 9, 11, 14, 18, 20.
+#[inline]
+fn noise_bits(s: u32) -> u32 {
+    (s & 1)
+        | ((s >> 1) & 0x02)
+        | ((s >> 3) & 0x04)
+        | ((s >> 6) & 0x08)
+        | ((s >> 7) & 0x10)
+        | ((s >> 9) & 0x20)
+        | ((s >> 12) & 0x40)
+        | ((s >> 13) & 0x80)
+}
+
+/// Register bit mask for a set of output bits (inverse of `noise_bits`).
+#[inline]
+fn noise_unbits(o: u32) -> u32 {
+    (o & 1)
+        | ((o & 0x02) << 1)
+        | ((o & 0x04) << 3)
+        | ((o & 0x08) << 6)
+        | ((o & 0x10) << 7)
+        | ((o & 0x20) << 9)
+        | ((o & 0x40) << 12)
+        | ((o & 0x80) << 13)
+}
 
 #[inline]
 fn noise_next(s: u32) -> u32 {
@@ -55,17 +87,22 @@ struct Voice {
     wave: u16,
     hold: u16,
     hold_stamp: u64,
+    msb_pull: bool,
+    acc_prev: u32,
+    npipe: u8,
+    test_cnt: u32,
 }
 impl_snap!(Voice {
     acc, shift, freq, pw, ctrl, ad, sr, env, state, rate_counter, rate_period, exp_counter,
-    exp_period, hold_zero, wave, hold, hold_stamp
+    exp_period, hold_zero, wave, hold, hold_stamp, msb_pull, acc_prev, npipe, test_cnt
 });
 
 impl Voice {
     fn new() -> Voice {
         Voice {
             acc: 0x55_5555,
-            shift: 0x7f_fff8,
+            acc_prev: 0x55_5555,
+            shift: 0x7f_fffe,
             rate_period: RATE_PERIOD[0],
             exp_period: 1,
             hold_zero: true,
@@ -94,9 +131,13 @@ impl Voice {
         }
         self.update_rate();
         if val & 8 != 0 && old & 8 == 0 {
-            // test bit: accumulator cleared (held in tick), noise register reset
+            // test bit: accumulator cleared (held in tick)
             self.acc = 0;
-            self.shift = 0x7f_fff8;
+            self.test_cnt = 0;
+        } else if val & 8 == 0 && old & 8 != 0 {
+            // releasing test clocks the noise register once; the test line forces the
+            // OR with bit 22 high, so the input bit is NOT bit 17.
+            self.shift = ((self.shift << 1) & 0x7f_ffff) | (!(self.shift >> 17) & 1);
         }
     }
 
@@ -178,10 +219,11 @@ impl Voice {
             }
             return self.hold;
         }
-        let acc = self.acc;
+        // 8580: waveform selector sees the accumulator one cycle late.
+        let acc = if m8580 { self.acc_prev } else { self.acc };
         let mut out: u16 = 0xfff;
         if sel & 1 != 0 {
-            let msb = (acc & 0x80_0000 != 0) ^ (self.ctrl & 4 != 0 && ring);
+            let msb = (acc & 0x80_0000 != 0) ^ (self.ctrl & 4 != 0 && !ring);
             let t = ((acc >> 11) & 0xfff) as u16;
             out &= if msb { t ^ 0xfff } else { t };
         }
@@ -189,25 +231,27 @@ impl Voice {
             out &= (acc >> 12) as u16;
         }
         if sel & 4 != 0 {
-            if self.ctrl & 8 == 0 && ((acc >> 12) as u16) < self.pw {
+            if self.ctrl & 8 == 0 && ((self.acc_prev >> 12) as u16) < self.pw {
                 out = 0;
             }
         }
         if sel & 8 != 0 {
             let s = self.shift;
-            let n = ((s >> 15) & 0x80)
-                | ((s >> 14) & 0x40)
-                | ((s >> 11) & 0x20)
-                | ((s >> 9) & 0x10)
-                | ((s >> 8) & 0x08)
-                | ((s >> 5) & 0x04)
-                | ((s >> 3) & 0x02)
-                | (s & 0x01);
+            let n = noise_bits(s);
             out &= (n as u16) << 4;
+            if sel != 8 {
+                // write-back: bits pulled low by the combined waveform clear the register bits
+                let keep = n & ((out >> 4) as u32 & 0xff);
+                let gone = n & !keep;
+                self.shift &= !noise_unbits(gone);
+            }
         }
         if sel & (sel - 1) != 0 {
             out = combined(out, m8580);
         }
+        // 6581: a combined waveform with sawtooth that pulls output bit 11 low also drags the
+        // accumulator MSB low (zero enters the adder MSB on the next cycle).
+        self.msb_pull = !m8580 && sel & 2 != 0 && sel != 2 && out & 0x800 == 0;
         self.hold = out;
         self.hold_stamp = cycle;
         out
@@ -412,6 +456,7 @@ impl Sid {
         self.v = [Voice::new(), Voice::new(), Voice::new()];
         for (v, k) in self.v.iter_mut().zip(keep) {
             v.acc = k.0;
+            v.acc_prev = k.0;
             v.shift = k.1;
         }
         self.fc = 0;
@@ -490,18 +535,33 @@ impl Sid {
         let mut rise = [false; 3];
         for i in 0..3 {
             let v = &mut self.v[i];
+            v.acc_prev = v.acc;
+            let mut r19 = false;
             if v.ctrl & 8 != 0 {
                 v.acc = 0;
+                if v.test_cnt < TEST_RESET_CYCLES {
+                    v.test_cnt += 1;
+                    if v.test_cnt == TEST_RESET_CYCLES {
+                        v.shift = 0x7f_ffff;
+                    }
+                }
             } else {
+                if v.msb_pull {
+                    v.acc &= 0x7f_ffff;
+                    v.msb_pull = false;
+                }
                 let old = v.acc;
                 let new = (old + v.freq as u32) & 0xff_ffff;
                 v.acc = new;
                 let up = new & !old;
-                if up & 0x8_0000 != 0 {
-                    v.shift = noise_next(v.shift);
-                }
+                r19 = up & 0x8_0000 != 0;
                 rise[i] = up & 0x80_0000 != 0;
             }
+            v.npipe = (v.npipe << 1) | r19 as u8;
+            if v.npipe & (1 << NOISE_DELAY) != 0 {
+                v.shift = noise_next(v.shift);
+            }
+            v.npipe &= (1 << NOISE_DELAY) - 1;
             v.env_tick();
         }
         for i in 0..3 {
