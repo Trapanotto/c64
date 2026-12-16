@@ -41,47 +41,59 @@ struct Timer {
     cnt: u16,
     latch: u16,
     cr: u8,
-    /// decrement armed for the next tick (sampled START and count event)
-    en: bool,
-    /// load counter from latch in the next tick
-    load1: bool,
+    /// count pipeline: `p1` = sampled START & event, `p2` = one cycle later; decrement on `p2`
+    p1: bool,
+    p2: bool,
+    /// force load pipeline (first load in the second tick after the write)
+    fl1: bool,
+    fl2: bool,
+    /// load again in the next tick (a load always lasts two cycles)
+    ld2: bool,
     toggle: bool,
     pulse: bool,
 }
-impl_snap!(Timer { cnt, latch, cr, en, load1, toggle, pulse });
+impl_snap!(Timer { cnt, latch, cr, p1, p2, fl1, fl2, ld2, toggle, pulse });
 
 impl Timer {
     /// One cycle. `event`: count event of this cycle. Returns true on underflow.
+    #[inline]
     fn step(&mut self, event: bool) -> bool {
-        let mut uf = false;
+        let count = self.p2;
+        self.p2 = self.p1;
+        self.p1 = self.cr & 1 != 0 && event;
         self.pulse = false;
-        if self.load1 {
+        let load = self.fl2 || self.ld2;
+        self.ld2 = self.fl2;
+        self.fl2 = self.fl1;
+        self.fl1 = false;
+        if load {
             self.cnt = self.latch;
-            self.load1 = false;
-        } else if self.en {
-            if self.cnt == 0 {
-                uf = true;
-                self.cnt = self.latch;
-            } else {
-                self.cnt -= 1;
-            }
+            return false;
         }
-        if uf {
-            if self.cr & 8 != 0 {
-                self.cr &= !1;
-            }
-            self.toggle = !self.toggle;
-            self.pulse = true;
+        if count && self.cnt != 0 {
+            self.cnt -= 1;
         }
-        self.en = self.cr & 1 != 0 && event;
-        uf
+        if self.cnt != 0 || !self.p2 {
+            return false;
+        }
+        // underflow: counter is zero and another count is on its way
+        self.cnt = self.latch;
+        self.ld2 = true;
+        if self.cr & 8 != 0 {
+            self.cr &= !1;
+            self.p1 = false;
+            self.p2 = false;
+        }
+        self.toggle = !self.toggle;
+        self.pulse = true;
+        true
     }
     fn out(&self) -> bool {
         if self.cr & 4 != 0 { self.toggle } else { self.pulse }
     }
     fn write_cr(&mut self, val: u8) {
         if val & 0x10 != 0 {
-            self.load1 = true;
+            self.fl1 = true;
         }
         let new = val & !0x10;
         if new & 1 != 0 && self.cr & 1 == 0 {
@@ -173,14 +185,8 @@ impl Cia {
     }
 
     pub fn tick(&mut self) {
-        // IRQ line follows the flags/mask state at the start of the tick (1 cycle delay).
-        let pend = self.icr_data & self.icr_mask & 0x1f != 0;
-        if !pend {
-            self.line_off();
-        } else if self.hold {
-            self.hold = false;
-            self.irq_line = false;
-        } else {
+        // IR (ICR bit 7, IRQ line) follows flags & mask one cycle later.
+        if self.icr_data & self.icr_mask & 0x1f != 0 {
             self.irq_line = true;
         }
         let prev = self.rd_hist & 1 != 0;
@@ -199,18 +205,16 @@ impl Cia {
         let uf_b = self.tb.step(ev_b);
 
         let mut set = 0u8;
-        let mut delay = false;
+        let _ = prev2;
         if uf_a {
             set |= 1;
-            delay |= prev;
-            if self.ta.cr & 0x40 != 0 && self.tx_step() { set |= 8; delay |= prev; }
+            if self.ta.cr & 0x40 != 0 && self.tx_step() { set |= 8; }
         }
         if uf_b {
             if prev {
                 // timer B bug: flag lost
             } else {
                 set |= 2;
-                delay |= prev2;
             }
         }
         if edge && self.ta.cr & 0x40 == 0 {
@@ -232,15 +236,12 @@ impl Cia {
                 let per = if self.ta.cr & 0x80 != 0 { 5 } else { 6 };
                 if self.tod_div >= per {
                     self.tod_div = 0;
-                    if self.tod_tenth() { set |= 4; delay |= prev; }
+                    if self.tod_tenth() { set |= 4; }
                 }
             }
         }
 
-        if set != 0 {
-            self.icr_data |= set;
-            if delay { self.hold = true; }
-        }
+        self.icr_data |= set;
     }
 
     fn line_off(&mut self) {
@@ -340,7 +341,7 @@ impl Cia {
             }
             12 => self.sdr,
             13 => {
-                let b7 = if self.icr_data & self.icr_mask & 0x1f != 0 { 0x80 } else { 0 };
+                let b7 = if self.irq_line { 0x80 } else { 0 };
                 (self.icr_data & 0x1f) | b7
             }
             14 => self.ta.cr,
@@ -380,12 +381,12 @@ impl Cia {
             4 => self.ta.latch = (self.ta.latch & 0xff00) | val as u16,
             5 => {
                 self.ta.latch = (self.ta.latch & 0x00ff) | ((val as u16) << 8);
-                if self.ta.cr & 1 == 0 { self.ta.load1 = true; }
+                if self.ta.cr & 1 == 0 { self.ta.fl1 = true; }
             }
             6 => self.tb.latch = (self.tb.latch & 0xff00) | val as u16,
             7 => {
                 self.tb.latch = (self.tb.latch & 0x00ff) | ((val as u16) << 8);
-                if self.tb.cr & 1 == 0 { self.tb.load1 = true; }
+                if self.tb.cr & 1 == 0 { self.tb.fl1 = true; }
             }
             r @ 8..=11 => self.write_tod((r - 8) as usize, val),
             12 => {
