@@ -10,7 +10,9 @@ Takt: 985248 Hz, 63 Zyklen/Zeile, 312 Zeilen. Keine externen Rust-Crates. Kein `
 3. `cpu.set_irq(vic.irq() || cia1.irq() || cart)`, `cpu.set_nmi(cia2.irq() || restore)`
 4. `cpu.tick(bus, rdy = vic.ba())` – genau ein Buszugriff
 5. `sid.tick()`
-6. 1541 anteilig (1 MHz gegen 985248 Hz, Akkumulator), IEC-Leitungen danach neu berechnen
+6. 1541 anteilig (1 MHz gegen 985248 Hz, Akkumulator). Das Laufwerk sieht dabei die C64-Ausgaenge (CIA2 PA) vom
+   Stand VOR dem CPU-Zugriff dieses Zyklus: ein Schreibzugriff auf $DD00 in Zyklus n wirkt erst in den Laufwerkstakten
+   von Zyklus n+1, Laufwerksausgaben sind fuer den C64 ab Zyklus n+1 sichtbar. IEC-Leitungen danach neu berechnen.
 
 Registerzugriffe der CPU liegen also NACH dem tick der Chips im selben Zyklus. Jeder Chip modelliert
 seine internen Verzögerungen (z. B. CIA-Interrupt einen Zyklus nach Unterlauf) relativ zu dieser Reihenfolge.
