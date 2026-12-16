@@ -24,6 +24,7 @@ pub struct Drive {
     zone: u8,
     write_protect: bool,
     wps_swap: u32,
+    bus: u8,
 }
 
 impl Default for Drive { fn default() -> Self { Self::new() } }
@@ -43,6 +44,7 @@ impl Snap for Drive {
         self.zone.snap(s);
         self.write_protect.snap(s);
         self.wps_swap.snap(s);
+        self.bus.snap(s);
         if s.is_loading() { self.phase &= 3; self.zone &= 3; }
     }
 }
@@ -52,25 +54,47 @@ struct DriveBus<'a> {
     rom: &'a [u8],
     via1: &'a mut Via,
     via2: &'a mut Via,
+    /// Last value on the data bus; unmapped addresses read it back (open bus).
+    bus: &'a mut u8,
+}
+
+/// Address decoding of the 1541 board: ROM with A15, RAM when A11 = A12 = 0 (mirrored by A13/A14),
+/// VIA1 at $1800 and VIA2 at $1C00 (mirrored likewise). Everything else is not driven (openbus tests).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Area { Rom, Ram, Via1, Via2, Open }
+
+#[inline]
+pub fn decode(addr: u16) -> Area {
+    if addr & 0x8000 != 0 { return Area::Rom; }
+    match addr & 0x1C00 {
+        0x0000 | 0x0400 => Area::Ram,
+        0x1800 => Area::Via1,
+        0x1C00 => Area::Via2,
+        _ => Area::Open,
+    }
 }
 
 impl Bus for DriveBus<'_> {
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
-        if addr & 0x8000 != 0 { return self.rom.get((addr & 0x3FFF) as usize).copied().unwrap_or(0); }
-        match addr & 0x1C00 {
-            0x1800 => self.via1.read(addr as u8 & 15),
-            0x1C00 => self.via2.read(addr as u8 & 15),
-            _ => self.ram[(addr & 0x7FF) as usize],
-        }
+        let v = match decode(addr) {
+            Area::Rom => self.rom.get((addr & 0x3FFF) as usize).copied().unwrap_or(0),
+            Area::Ram => self.ram[(addr & 0x7FF) as usize],
+            Area::Via1 => self.via1.read(addr as u8 & 15),
+            Area::Via2 => self.via2.read(addr as u8 & 15),
+            Area::Open => *self.bus,
+        };
+        *self.bus = v;
+        v
     }
     #[inline]
     fn write(&mut self, addr: u16, val: u8) {
-        if addr & 0x8000 != 0 { return; }
-        match addr & 0x1C00 {
-            0x1800 => self.via1.write(addr as u8 & 15, val),
-            0x1C00 => self.via2.write(addr as u8 & 15, val),
-            _ => self.ram[(addr & 0x7FF) as usize] = val,
+        *self.bus = val;
+        match decode(addr) {
+            Area::Ram => self.ram[(addr & 0x7FF) as usize] = val,
+            Area::Via1 => self.via1.write(addr as u8 & 15, val),
+            Area::Via2 => self.via2.write(addr as u8 & 15, val),
+            Area::Rom | Area::Open => {}
         }
     }
 }
@@ -101,6 +125,7 @@ impl Drive {
             zone: 3,
             write_protect: false,
             wps_swap: 0,
+            bus: 0,
         };
         d.reset();
         d
@@ -176,7 +201,7 @@ impl Drive {
         self.via1.tick();
         self.via2.tick();
         self.cpu.set_irq(self.via1.irq() || self.via2.irq());
-        let mut bus = DriveBus { ram: &mut self.ram, rom: &self.rom, via1: &mut self.via1, via2: &mut self.via2 };
+        let mut bus = DriveBus { ram: &mut self.ram, rom: &self.rom, via1: &mut self.via1, via2: &mut self.via2, bus: &mut self.bus };
         self.cpu.tick(&mut bus, true);
         self.update_outputs();
     }
@@ -211,11 +236,12 @@ impl Drive {
 
     /// Memory read without side effects.
     pub fn peek(&self, addr: u16) -> u8 {
-        if addr & 0x8000 != 0 { return self.rom.get((addr & 0x3FFF) as usize).copied().unwrap_or(0); }
-        match addr & 0x1C00 {
-            0x1800 => self.via1.peek(addr as u8 & 15),
-            0x1C00 => self.via2.peek(addr as u8 & 15),
-            _ => self.ram[(addr & 0x7FF) as usize],
+        match decode(addr) {
+            Area::Rom => self.rom.get((addr & 0x3FFF) as usize).copied().unwrap_or(0),
+            Area::Ram => self.ram[(addr & 0x7FF) as usize],
+            Area::Via1 => self.via1.peek(addr as u8 & 15),
+            Area::Via2 => self.via2.peek(addr as u8 & 15),
+            Area::Open => self.bus,
         }
     }
 
@@ -225,4 +251,41 @@ impl Drive {
     pub fn via1(&self) -> &Via { &self.via1 }
     pub fn via2(&self) -> &Via { &self.via2 }
     pub fn head(&self) -> &Head { &self.head }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Drive with a ROM that runs `code` from $C000.
+    pub(crate) fn drive_with(code: &[u8]) -> Drive {
+        let mut rom = vec![0xEA; 0x4000];
+        rom[..code.len()].copy_from_slice(code);
+        rom[0x3FFC..0x3FFE].copy_from_slice(&[0x00, 0xC0]);
+        let mut d = Drive::new();
+        assert!(d.set_rom(&rom));
+        d.reset();
+        d
+    }
+
+    #[test]
+    fn open_bus_and_mirrors() {
+        let mut d = drive_with(&[
+            0xA2, 0x01, 0xBD, 0xFF, 0x07, 0x85, 0x10, // LDX #1, LDA $07FF,X (dummy read $0700), STA $10
+            0xAD, 0x23, 0x48, 0x85, 0x11, // LDA $4823 (open): last bus value = $48
+            0xA9, 0x77, 0x8D, 0x05, 0x60, // STA $6005: RAM mirror
+            0x8D, 0x05, 0x08, // STA $0805: open, ignored
+            0x4C, 0x16, 0xC0,
+        ]);
+        d.ram_mut()[0x700] = 0x5A;
+        d.ram_mut()[0x005] = 0x00;
+        for _ in 0..100 { d.tick(false, false, false); }
+        assert_eq!(d.ram()[0x10], 0x5A);
+        assert_eq!(d.ram()[0x11], 0x48);
+        assert_eq!(d.ram()[0x05], 0x77);
+        assert_eq!(d.peek(0x2005), 0x77);
+        assert_eq!(decode(0x3800), Area::Via1);
+        assert_eq!(decode(0x7C0F), Area::Via2);
+        assert_eq!(decode(0x1000), Area::Open);
+    }
 }
