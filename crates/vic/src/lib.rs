@@ -656,7 +656,7 @@ impl Vic {
                     let b = 1u8 << n;
                     self.sp_mc[n] = self.sp_mcbase[n];
                     if self.sp_dma & b != 0 {
-                        if self.regs[1 + 2 * n] == y {
+                        if self.regs[1 + 2 * n] == y && self.regs[0x15] & b != 0 {
                             self.sp_disp |= b;
                         }
                     } else {
