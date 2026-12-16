@@ -123,6 +123,7 @@ impl Sys {
         }
         self.ddr = 0;
         self.port = 0;
+        self.float = 0;
         self.float_until = [0; 2];
         self.test_exit = None;
         self.restore = 0;
@@ -161,8 +162,9 @@ impl Sys {
     }
 
     fn port_pins(&self) -> u8 {
-        // Bits 0-2 und 4 haben Pull-ups (4: keine Datasette-Taste gedrueckt), 6/7 halten kurz ihre Ladung.
-        let mut f = 0x17;
+        // Bits 0-2 und 4 haben Pull-ups (4: keine Datasette-Taste gedrueckt). Bit 3 haelt seinen Pegel,
+        // 6/7 nur kurz; Bit 5 zieht der Motortreiber auf Low.
+        let mut f = 0x17 | self.float & 8;
         if self.cycles < self.float_until[0] {
             f |= self.float & 0x40
         }
@@ -178,6 +180,9 @@ impl Sys {
             self.ddr = v
         } else {
             self.port = v
+        }
+        if od & 8 != 0 {
+            self.float = (self.float & !8) | (op & 8);
         }
         for (i, bit) in [0x40u8, 0x80].into_iter().enumerate() {
             if od & bit != 0 && self.ddr & bit == 0 {
