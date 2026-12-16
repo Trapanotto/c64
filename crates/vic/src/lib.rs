@@ -115,6 +115,7 @@ pub struct Vic {
     // border
     main_ff: bool,
     vert_ff: bool,
+    vblank: bool,
     // sprites
     sp_ptr: [u8; 8],
     sp_mc: [u8; 8],
@@ -197,6 +198,7 @@ impl Vic {
             gpair: 0,
             main_ff: true,
             vert_ff: true,
+            vblank: true,
             sp_ptr: [0; 8],
             sp_mc: [0; 8],
             sp_mcbase: [0; 8],
@@ -595,6 +597,17 @@ impl Vic {
             self.update_raster_irq();
         }
         let r11 = self.regs[0x11];
+        // vertical border flip-flop: set in every cycle in which the raster
+        // line equals the bottom compare value (vborder2: RSEL cleared for a
+        // few cycles anywhere in line 247 closes the border); reset at the
+        // start of the top line if DEN is set ("cycle 63" rule; denrsel:
+        // clearing DEN in cycle 1 of line 51 is too late)
+        let (top, bottom) = if r11 & 0x08 != 0 { (51, 251) } else { (55, 247) };
+        if line == bottom {
+            self.vert_ff = true;
+        } else if c == 1 && line == top && r11 & 0x10 != 0 {
+            self.vert_ff = false;
+        }
         if line == 0x30 && r11 & 0x10 != 0 {
             self.den_latch = true;
         }
@@ -720,15 +733,6 @@ impl Vic {
         }
         let in_group = self.pend_n > 0 && self.pend_at[0].wrapping_sub(gpos) < 8;
         let r11 = self.rr[0x11];
-        if c == 63 {
-            // vertical border unit, rules for "cycle 63"
-            let (top, bottom) = if r11 & 0x08 != 0 { (51, 251) } else { (55, 247) };
-            if self.line == bottom {
-                self.vert_ff = true;
-            } else if self.line == top && r11 & 0x10 != 0 {
-                self.vert_ff = false;
-            }
-        }
         let r16 = self.rr[0x16];
         let border = self.regs[0x20] & 15;
         let csel = r16 & 8 != 0;
@@ -798,6 +802,7 @@ impl Vic {
         let (mut lp, mut rp, mut load_p) = (lp, rp, load_p);
         let mut main = self.main_ff;
         let mut vert = self.vert_ff;
+        let mut vblank = self.vblank;
         let mut prio = self.rr[0x1b];
         let mut smc = self.rr[0x1c];
         let mut sxe = self.rr[0x1d];
@@ -872,10 +877,13 @@ impl Vic {
                 if !vert {
                     main = false;
                 }
+                // graphics are blanked by the state latched here (vborder2-36:
+                // the flip-flop set later in the line does not blank it)
+                vblank = vert;
             }
 
             let (gvm, gcol) = (self.gvm, self.gcol);
-            let (mut out, fg) = if vert {
+            let (mut out, fg) = if vblank {
                 (bg[0], false)
             } else {
                 match mode {
@@ -1012,6 +1020,7 @@ impl Vic {
         self.gpair = gpair;
         self.main_ff = main;
         self.vert_ff = vert;
+        self.vblank = vblank;
         self.coll_clr = 0;
     }
 
@@ -1086,6 +1095,7 @@ impl Snap for Vic {
         self.gpair.snap(s);
         self.main_ff.snap(s);
         self.vert_ff.snap(s);
+        self.vblank.snap(s);
         self.sp_ptr.snap(s);
         self.sp_mc.snap(s);
         self.sp_mcbase.snap(s);
