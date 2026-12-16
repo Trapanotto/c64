@@ -8,6 +8,10 @@ use c64_cpu::Cpu;
 
 /// Cycles during which the write-protect sensor is covered while a disk is inserted or removed.
 pub const WPS_SWAP_CYCLES: u32 = 400_000;
+/// Time the head needs for one half track step after the stepper coils change (inertia).
+/// Faster coil changes than this let the rotor fall back (drive/inertia: 4 half steps in ~2 ms
+/// do not move a real head); the DOS steps every ~15 ms, loaders at a few ms.
+pub const STEP_CYCLES: u16 = 1500;
 
 pub struct Drive {
     cpu: Cpu,
@@ -25,6 +29,9 @@ pub struct Drive {
     write_protect: bool,
     wps_swap: u32,
     bus: u8,
+    /// Head movement in progress: cycles left and direction (+1/-1, 0 = resting).
+    step_timer: u16,
+    step_dir: i8,
 }
 
 impl Default for Drive { fn default() -> Self { Self::new() } }
@@ -45,6 +52,10 @@ impl Snap for Drive {
         self.write_protect.snap(s);
         self.wps_swap.snap(s);
         self.bus.snap(s);
+        self.step_timer.snap(s);
+        let mut dir = self.step_dir as u8;
+        dir.snap(s);
+        self.step_dir = dir as i8;
         if s.is_loading() { self.phase &= 3; self.zone &= 3; }
     }
 }
@@ -126,6 +137,8 @@ impl Drive {
             write_protect: false,
             wps_swap: 0,
             bus: 0,
+            step_timer: 0,
+            step_dir: 0,
         };
         d.reset();
         d
@@ -186,6 +199,7 @@ impl Drive {
 
         // Disk electronics.
         if self.motor {
+            self.stepper();
             let protect = !self.wps();
             self.head.cycle(self.zone, self.via2.pa_out(), protect);
         }
@@ -212,18 +226,34 @@ impl Drive {
         self.motor = pb & 0x04 != 0;
         self.led = pb & 0x08 != 0;
         self.zone = (pb >> 5) & 3;
-        let ph = pb & 3;
-        if ph != self.phase {
-            if self.motor {
-                match ph.wrapping_sub(self.phase) & 3 {
-                    1 => self.head.step(true),
-                    3 => self.head.step(false),
-                    _ => {}
-                }
-            }
-            self.phase = ph;
-        }
+        self.phase = pb & 3;
         self.head.set_write_mode(!self.via2.cb2_out());
+    }
+
+    /// Stepper motor (coils powered with the spindle motor): the head is pulled one half track
+    /// towards the energised coil, which takes STEP_CYCLES. Coil phase 2 away from the head pulls
+    /// both ways; a moving head keeps its direction then, a resting one stays (as VICE).
+    /// A direction change restarts the movement, so quickly cycling coils leave the head in place.
+    fn stepper(&mut self) {
+        let pos = self.head.half_track.wrapping_sub(2) & 3;
+        let dir = match self.phase.wrapping_sub(pos) & 3 {
+            0 => { self.step_timer = 0; self.step_dir = 0; return; }
+            1 => 1,
+            3 => -1,
+            _ => self.step_dir,
+        };
+        if dir == 0 { return; }
+        if dir != self.step_dir || self.step_timer == 0 {
+            self.step_dir = dir;
+            self.step_timer = STEP_CYCLES;
+        }
+        self.step_timer -= 1;
+        if self.step_timer == 0 {
+            let before = self.head.half_track;
+            self.head.step(dir > 0);
+            // At the end stop the head cannot follow: rest there.
+            if self.head.half_track == before { self.step_dir = 0; } else { self.step_timer = 0; }
+        }
     }
 
     pub fn clk_out(&self) -> bool { !self.rom.is_empty() && iec_outputs(self.via1.pb_out(), self.atn).0 }
@@ -287,5 +317,46 @@ mod tests {
         assert_eq!(decode(0x3800), Area::Via1);
         assert_eq!(decode(0x7C0F), Area::Via2);
         assert_eq!(decode(0x1000), Area::Open);
+    }
+
+    /// ROM loop that copies RAM $00 to VIA2 port B (motor, stepper phase).
+    fn stepper_drive() -> Drive {
+        let mut d = drive_with(&[0xA9, 0x0F, 0x8D, 0x02, 0x1C, 0xA5, 0x00, 0x8D, 0x00, 0x1C, 0x4C, 0x05, 0xC0]);
+        d.ram_mut()[0] = 0x06; // motor on, coil 2 = head position on track 18
+        for _ in 0..3000 { d.tick(false, false, false); }
+        assert_eq!(d.half_track(), 36);
+        d
+    }
+
+    #[test]
+    fn stepper_moves_after_a_delay() {
+        let mut d = stepper_drive();
+        d.ram_mut()[0] = 0x07;
+        for _ in 0..STEP_CYCLES - 20 { d.tick(false, false, false); }
+        assert_eq!(d.half_track(), 36);
+        for _ in 0..40 { d.tick(false, false, false); }
+        assert_eq!(d.half_track(), 37);
+        // Two half steps in a row (full track) work.
+        d.ram_mut()[0] = 0x04;
+        for _ in 0..400 { d.tick(false, false, false); }
+        d.ram_mut()[0] = 0x05;
+        for _ in 0..2 * STEP_CYCLES as u32 { d.tick(false, false, false); }
+        assert_eq!(d.half_track(), 39);
+    }
+
+    #[test]
+    fn stepper_inertia_fast_cycle_keeps_head() {
+        // drive/inertia: four half steps 256..512 cycles apart end on the original coil.
+        let mut d = stepper_drive();
+        for ph in [1u8, 0, 3, 2] {
+            d.ram_mut()[0] = 0x04 | ph;
+            for _ in 0..500 { d.tick(false, false, false); }
+        }
+        for _ in 0..5000 { d.tick(false, false, false); }
+        assert_eq!(d.half_track(), 36);
+        // Motor off: no coil power, no movement.
+        d.ram_mut()[0] = 0x03;
+        for _ in 0..5000 { d.tick(false, false, false); }
+        assert_eq!(d.half_track(), 36);
     }
 }
