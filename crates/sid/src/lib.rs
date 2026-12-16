@@ -64,6 +64,7 @@ impl_snap!(Voice {
 impl Voice {
     fn new() -> Voice {
         Voice {
+            acc: 0x55_5555,
             shift: 0x7f_fff8,
             rate_period: RATE_PERIOD[0],
             exp_period: 1,
@@ -406,7 +407,13 @@ impl Sid {
     }
 
     pub fn reset(&mut self) {
+        // Reset leaves oscillator phase and noise register untouched (only power-up sets them).
+        let keep: Vec<(u32, u32)> = self.v.iter().map(|v| (v.acc, v.shift)).collect();
         self.v = [Voice::new(), Voice::new(), Voice::new()];
+        for (v, k) in self.v.iter_mut().zip(keep) {
+            v.acc = k.0;
+            v.shift = k.1;
+        }
         self.fc = 0;
         self.res = 0;
         self.filt = 0;
