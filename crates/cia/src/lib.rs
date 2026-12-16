@@ -324,10 +324,13 @@ impl Cia {
 
     pub fn peek(&self, reg: u8, pa_in: u8, pb_in: u8) -> u8 {
         match reg & 15 {
-            0 => (self.pr[0] & self.ddr[0]) | (pa_in & !self.ddr[0]),
+            // Gelesen wird der Pegel am Pin: auch ein Ausgang auf High liest 0, wenn ihn
+            // eine Taste oder ein Joystick auf Low zieht.
+            0 => self.pa_out() & pa_in,
+            // Ausnahme: ein auf PB6/PB7 geschalteter Timer ueberlagert den Pin.
             1 => {
-                let (lv, drv) = self.pb_levels();
-                (lv & drv) | (pb_in & !drv)
+                let timer = (self.ta.cr & 2) << 5 | (self.tb.cr & 2) << 6;
+                self.pb_out() & (pb_in | timer)
             }
             2 => self.ddr[0],
             3 => self.ddr[1],
@@ -749,7 +752,8 @@ mod tests {
         c.write(2, 0x0f);
         c.write(0, 0xa5);
         assert_eq!(c.pa_out(), 0xf5);
-        assert_eq!(c.peek(0, 0x3c, 0), 0x35); // low nibble own, high nibble pins
+        assert_eq!(c.peek(0, 0x3f, 0), 0x35); // outputs own level, inputs follow the pins
+        assert_eq!(c.peek(0, 0x3c, 0), 0x34); // an output held low from outside reads 0
         c.write(3, 0xff);
         c.write(1, 0x12);
         assert_eq!(c.pb_out(), 0x12);

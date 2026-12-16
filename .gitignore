@@ -3,7 +3,8 @@ node_modules/
 dist/
 web/public/c64.wasm
 web/public/roms/
-roms/user/
+roms/*
+!roms/open/
 testdata/cpu/*.json
 .claude/
 testdata/vice/

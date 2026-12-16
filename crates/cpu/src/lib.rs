@@ -47,8 +47,10 @@ const FU: u8 = 0x20;
 const FV: u8 = 0x40;
 const FN: u8 = 0x80;
 
-/// Value of the unstable "magic" constant used by ANE ($8B) and LXA ($AB).
+/// "Magic" constant of LXA ($AB), and of ANE ($8B) when RDY stalls its operand fetch.
 pub const ANE_MAGIC: u8 = 0xEE;
+/// ANE constant in undisturbed cycles on a typical C64 (chip dependent, see `Cpu::ane_magic`).
+pub const ANE_MAGIC_C64: u8 = 0xEF;
 
 // ---------------------------------------------------------------------------
 // Opcode tables (mnemonics, disassembler addressing modes, execution decode)
@@ -369,7 +371,9 @@ pub struct Cpu {
     base_hi: u8,
     /// Indexed address crossed a page.
     crossed: bool,
-    /// A stall happened since the last address-forming cycle.
+    /// ANE constant without a stall; a property of the chip, not part of snapshots.
+    pub ane_magic: u8,
+    /// A stall happened since the opcode fetch or the last address-forming cycle.
     stalled: bool,
     /// RDY stalled the cycle before an SH* write: drop the "& (H+1)".
     sh_drop: bool,
@@ -419,6 +423,7 @@ impl Cpu {
             data: 0,
             base_hi: 0,
             crossed: false,
+            ane_magic: ANE_MAGIC_C64,
             stalled: false,
             sh_drop: false,
             irq_line: false,
@@ -658,7 +663,8 @@ impl Cpu {
             }
             O_ARR => self.arr(v),
             O_ANE => {
-                self.a = (self.a | ANE_MAGIC) & self.x & v;
+                let magic = if self.stalled { self.ane_magic & ANE_MAGIC } else { self.ane_magic };
+                self.a = (self.a | magic) & self.x & v;
                 self.nz(self.a);
             }
             O_LXA => {
@@ -847,6 +853,7 @@ impl Cpu {
                     let op = rd!(pc);
                     self.pc = pc.wrapping_add(1);
                     self.opcode = op;
+                    self.stalled = false;
                     let d = DECODE[op as usize];
                     self.state = d[0];
                     self.oper = d[1];
@@ -984,9 +991,11 @@ impl Cpu {
                         self.s
                     }
                 };
-                let v = if self.sh_drop { base } else { base & self.base_hi.wrapping_add(1) };
+                // A stall drops the "& (H+1)" from the value only, never from the address.
+                let masked = base & self.base_hi.wrapping_add(1);
+                let v = if self.sh_drop { base } else { masked };
                 if self.crossed {
-                    self.addr = ((v as u16) << 8) | (self.addr & 0xff);
+                    self.addr = ((masked as u16) << 8) | (self.addr & 0xff);
                 }
                 bus.write(self.addr, v);
                 done!();

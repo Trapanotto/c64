@@ -163,6 +163,7 @@ fn run_case(case: &J, bus: &mut TBus) -> Result<(), String> {
         })
         .collect();
     let mut cpu = Cpu::new();
+    cpu.ane_magic = 0xEE; // constant of the chip the reference data models
     // finish the reset sequence on a zeroed bus
     for v in bus.mem.iter_mut() {
         *v = 0;
