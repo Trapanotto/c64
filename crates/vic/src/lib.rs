@@ -42,6 +42,7 @@ use c64_common::{Snap, Snapper, VicMem};
 pub const FB_W: usize = 504;
 pub const FB_H: usize = 312;
 const LINES: u16 = 312;
+const PEND: usize = 8;
 
 /// Sprite X coordinate of pixel 0 of each cycle (index 1..=63).
 static X0: [u16; 64] = {
@@ -137,6 +138,15 @@ pub struct Vic {
     last_phi1: u8,
     last_codes: [u8; 8],
     last_base: u32,
+    // pixel-side copies of $D000-$D01F and their pending changes
+    rr: [u8; 32],
+    gseq: u32,
+    pend_n: u8,
+    pend_at: [u32; PEND],
+    pend_reg: [u8; PEND],
+    pend_mask: [u8; PEND],
+    pend_val: [u8; PEND],
+    pub tune: [u8; 8],
     frame_ready: bool,
     started: bool,
     front: Vec<u8>,
@@ -205,6 +215,14 @@ impl Vic {
             last_phi1: 0xff,
             last_codes: [0x20; 8],
             last_base: 0,
+            rr: [0; 32],
+            gseq: 0,
+            pend_n: 0,
+            pend_at: [0; PEND],
+            pend_reg: [0; PEND],
+            pend_mask: [0; PEND],
+            pend_val: [0; PEND],
+            tune: [4, 0, 4, 1, 2, 3, 2, 0],
             frame_ready: false,
             started: false,
             front: Vec::new(),
@@ -222,7 +240,9 @@ impl Vic {
     pub fn reset(&mut self) {
         let front = std::mem::take(&mut self.front);
         let back = std::mem::take(&mut self.back);
+        let tune = self.tune;
         *self = Self::blank();
+        self.tune = tune;
         self.front = front;
         self.back = back;
     }
@@ -307,6 +327,9 @@ impl Vic {
 
     pub fn write(&mut self, reg: u8, val: u8) {
         let r = (reg & 0x3f) as usize;
+        if r <= 0x1d {
+            self.schedule_write(r, val);
+        }
         match r {
             0x11 => {
                 self.regs[r] = val;
@@ -341,6 +364,64 @@ impl Vic {
             }
             0x1a => self.regs[r] = val & 0x0f,
             _ => self.regs[r] = val,
+        }
+    }
+
+    /// Schedules the pixel-side effect of a register write in the current
+    /// cycle: field `mask` of `reg` changes `delay` pixels after the start of
+    /// the group of this cycle.
+    fn schedule(&mut self, reg: u8, mask: u8, val: u8, delay: u8) {
+        let at = self.gseq.wrapping_mul(8).wrapping_add(delay as u32);
+        let mut i = self.pend_n as usize;
+        if i == PEND {
+            // cannot happen with delays < 16; apply the oldest now
+            self.pop_pending();
+            i -= 1;
+        }
+        while i > 0 && self.pend_at[i - 1].wrapping_sub(at) as i32 > 0 {
+            self.pend_at[i] = self.pend_at[i - 1];
+            self.pend_reg[i] = self.pend_reg[i - 1];
+            self.pend_mask[i] = self.pend_mask[i - 1];
+            self.pend_val[i] = self.pend_val[i - 1];
+            i -= 1;
+        }
+        self.pend_at[i] = at;
+        self.pend_reg[i] = reg;
+        self.pend_mask[i] = mask;
+        self.pend_val[i] = val;
+        self.pend_n += 1;
+    }
+
+    fn pop_pending(&mut self) {
+        let r = self.pend_reg[0] as usize & 0x1f;
+        let m = self.pend_mask[0];
+        self.rr[r] = (self.rr[r] & !m) | (self.pend_val[0] & m);
+        let n = self.pend_n as usize;
+        self.pend_at.copy_within(1..n, 0);
+        self.pend_reg.copy_within(1..n, 0);
+        self.pend_mask.copy_within(1..n, 0);
+        self.pend_val.copy_within(1..n, 0);
+        self.pend_n -= 1;
+    }
+
+    /// Pixel-side registers: their render copies change after a delay.
+    fn schedule_write(&mut self, r: usize, val: u8) {
+        let t = self.tune;
+        match r {
+            0x00..=0x10 => self.schedule(r as u8, 0xff, val, t[0]),
+            0x11 => {
+                self.schedule(0x11, 0x60, val, t[1]);
+                self.schedule(0x11, 0x9f, val, 0);
+            }
+            0x16 => {
+                self.schedule(0x16, 0x07, val, t[2]);
+                self.schedule(0x16, 0x10, val, t[3]);
+                self.schedule(0x16, 0xe8, val, t[7]);
+            }
+            0x1b => self.schedule(0x1b, 0xff, val, t[4]),
+            0x1c => self.schedule(0x1c, 0xff, val, t[5]),
+            0x1d => self.schedule(0x1d, 0xff, val, t[6]),
+            _ => {}
         }
     }
 
@@ -609,7 +690,14 @@ impl Vic {
         let col0 = (c as usize - 1) * 8;
         let base = self.line as usize * FB_W + col0;
         self.last_base = base as u32;
-        let r11 = self.regs[0x11];
+        let gpos = self.gseq.wrapping_mul(8);
+        self.gseq = self.gseq.wrapping_add(1);
+        // register changes due before or within this group
+        while self.pend_n > 0 && self.pend_at[0].wrapping_sub(gpos) as i32 <= 0 {
+            self.pop_pending();
+        }
+        let in_group = self.pend_n > 0 && self.pend_at[0].wrapping_sub(gpos) < 8;
+        let r11 = self.rr[0x11];
         if c == 63 {
             // vertical border unit, rules for "cycle 63"
             let (top, bottom) = if r11 & 0x08 != 0 { (51, 251) } else { (55, 247) };
@@ -619,7 +707,7 @@ impl Vic {
                 self.vert_ff = false;
             }
         }
-        let r16 = self.regs[0x16];
+        let r16 = self.rr[0x16];
         let border = self.regs[0x20] & 15;
         let csel = r16 & 8 != 0;
         let lp = (if csel { 124usize } else { 131 }).wrapping_sub(col0);
@@ -632,10 +720,10 @@ impl Vic {
         let cand = self.sp_disp & !self.sp_active;
         if cand != 0 {
             let x0 = X0[c as usize];
-            let msb = self.regs[0x10];
+            let msb = self.rr[0x10];
             for n in 0..8 {
                 if cand & (1 << n) != 0 {
-                    let x = self.regs[2 * n] as u16 | (((msb >> n) as u16 & 1) << 8);
+                    let x = self.rr[2 * n] as u16 | (((msb >> n) as u16 & 1) << 8);
                     if x < 504 {
                         let off = (x + 504 - x0) % 504;
                         if off < 8 {
@@ -651,7 +739,7 @@ impl Vic {
         let mut gmcff = self.gmcff;
         let mut gpair = self.gpair;
 
-        if self.main_ff && lp >= 8 && rp >= 8 && work == 0 {
+        if self.main_ff && lp >= 8 && rp >= 8 && work == 0 && !in_group {
             // fast path: whole cycle in the border, no sprite pixels
             self.back[base..base + 8].fill(border);
             self.last_codes = [0x20; 8];
@@ -677,21 +765,62 @@ impl Vic {
             return;
         }
 
-        let mode = ((r11 >> 4) & 6) | ((r16 >> 4) & 1);
+        let mut mode = ((r11 >> 4) & 6) | ((r16 >> 4) & 1);
         // colour codes: < 16 literal colour, otherwise a colour register (resolved below)
         const BG: [u8; 4] = [0x21, 0x22, 0x23, 0x24];
         let bg = BG;
         let line = self.line;
-        let (top, bottom) = if r11 & 8 != 0 { (51, 251) } else { (55, 247) };
-        let den = r11 & 0x10 != 0;
+        let (mut top, mut bottom) = if r11 & 8 != 0 { (51, 251) } else { (55, 247) };
+        let mut den = r11 & 0x10 != 0;
+        let (mut lp, mut rp, mut load_p) = (lp, rp, load_p);
         let mut main = self.main_ff;
         let mut vert = self.vert_ff;
-        let prio = self.regs[0x1b];
-        let smc = self.regs[0x1c];
-        let sxe = self.regs[0x1d];
+        let mut prio = self.rr[0x1b];
+        let mut smc = self.rr[0x1c];
+        let mut sxe = self.rr[0x1d];
 
         let mut outbuf = [0u8; 8];
         for (p, out_px) in outbuf.iter_mut().enumerate() {
+            if in_group {
+                let pos = gpos.wrapping_add(p as u32);
+                let mut changed = false;
+                while self.pend_n > 0 && self.pend_at[0] == pos {
+                    self.pop_pending();
+                    changed = true;
+                }
+                if changed {
+                    let (r11, r16) = (self.rr[0x11], self.rr[0x16]);
+                    mode = ((r11 >> 4) & 6) | ((r16 >> 4) & 1);
+                    (top, bottom) = if r11 & 8 != 0 { (51, 251) } else { (55, 247) };
+                    den = r11 & 0x10 != 0;
+                    let csel = r16 & 8 != 0;
+                    lp = (if csel { 124usize } else { 131 }).wrapping_sub(col0);
+                    rp = (if csel { 444usize } else { 435 }).wrapping_sub(col0);
+                    load_p = ((r16 + 4) & 7) as usize;
+                    prio = self.rr[0x1b];
+                    smc = self.rr[0x1c];
+                    sxe = self.rr[0x1d];
+                    // X compare for sprites not yet started
+                    let cand = self.sp_disp & !self.sp_active;
+                    let x0 = X0[c as usize];
+                    let msb = self.rr[0x10];
+                    for n in 0..8 {
+                        let b = 1u8 << n;
+                        if cand & b != 0 {
+                            work &= !b;
+                            start[n] = 8;
+                            let x = self.rr[2 * n] as u16 | (((msb >> n) as u16 & 1) << 8);
+                            if x < 504 {
+                                let off = (x + 504 - x0) % 504;
+                                if off < 8 && off as usize >= p {
+                                    start[n] = off as u8;
+                                    work |= b;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if p == 4 {
                 self.latch();
             }
@@ -936,6 +1065,13 @@ impl Snap for Vic {
         self.last_phi1.snap(s);
         self.last_codes.snap(s);
         self.last_base.snap(s);
+        self.rr.snap(s);
+        self.gseq.snap(s);
+        self.pend_n.snap(s);
+        self.pend_at.snap(s);
+        self.pend_reg.snap(s);
+        self.pend_mask.snap(s);
+        self.pend_val.snap(s);
         self.frame_ready.snap(s);
         self.started.snap(s);
         if s.is_loading() {
@@ -960,6 +1096,7 @@ impl Snap for Vic {
             }
             self.gpair &= 3;
             self.last_base = self.last_base.min((FB_W * FB_H - 8) as u32);
+            self.pend_n = self.pend_n.min(PEND as u8);
             for c in self.last_codes.iter_mut() {
                 if *c >= 16 && !(0x20..=0x2e).contains(c) {
                     *c = 0x20;
