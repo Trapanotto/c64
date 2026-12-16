@@ -3,30 +3,33 @@
 //! # Cycle relations (contract order: `tick()` first, then the CPU access of the same cycle)
 //!
 //! Notation: "cycle N" = the cycle in which the CPU performs the access (after `tick()` of N).
-//! "tick N+k" = the `tick()` call of the k-th cycle after it.
+//! A read in cycle N sees the state after tick N. All numbers below were measured against
+//! hardware-derived test programs (VICE testprogs: CIA/timerbasics, CIA/reload0, CIA/cia-timer,
+//! Lorenz cia1ta/cia1tb/cia1pb6/imr/icr01).
 //!
-//! * Timer start: write CRA/CRB with START at cycle N. tick N+1 samples START (pipeline stage
-//!   "en"), tick N+2 performs the first decrement. A read in cycle N+1 still returns the latch
-//!   value, a read in cycle N+2 returns latch-1 (first decrement VISIBLE 2 cycles after the write).
-//! * Stop: write START=0 at cycle M: tick M+1 still decrements once (the stage is still armed),
-//!   from tick M+2 on the counter is frozen.
-//! * Force load (CR bit 4) and "write latch high while stopped": applied in tick N+1 (a read in
-//!   cycle N+1 sees the new counter; that tick does not decrement).
-//! * Underflow in tick t: counter == 0 and a decrement is due. The counter is reloaded in the same
-//!   tick, so it shows 0 in cycle t-1 and latch in cycle t; a period is latch+1 cycles. The ICR flag
-//!   is set in tick t (readable in cycle t). One-shot clears START in tick t.
-//! * IRQ line: `irq()` becomes true in tick t+1 (one cycle after the flag), i.e. the CPU sees it
-//!   when `set_irq` is evaluated after tick t+1. Mask writes (ICR $0D) take effect on the line in
-//!   the next tick as well (set and clear). Reading ICR clears flags and the line at once.
-//! * Timer B counting timer A underflows: A underflows in tick t, B decrements in tick t+1
-//!   (cascade delay of one cycle). In CNT modes the same: CNT edge seen in tick t, decrement t+1.
-//! * Timer B bug (old 6526, modelled): an ICR read in cycle t-1 (the cycle in which the counter of
-//!   B shows 0, i.e. "in the cycle of the underflow" in datasheet terms) loses the TB flag set in
-//!   tick t completely. A read in cycle t-2 ("just before") keeps the flag but delays the line by
-//!   one extra cycle (true in tick t+2). For all other sources (TA, SP, TOD alarm) a read in
-//!   cycle t-1 likewise delays the line by one extra cycle.
-//! * PB6/PB7: pulse = high for exactly the cycle of the underflow tick (visible after tick t,
-//!   gone after tick t+1). Toggle flips in tick t; it is set high when START goes 0 -> 1.
+//! * Count pipeline: START (and the count event) is sampled in tick N+1, passes one more stage
+//!   and decrements in tick N+3: written at N, a read at N+3 shows the first decrement. Stopping
+//!   at M lets the decrements of ticks M+1 and M+2 through.
+//! * Zero detection: underflow in a tick in which the counter is 0 (after this tick's decrement)
+//!   and another count is already in the pipeline. So a running timer never shows 0
+//!   (... 2 1 L L L-1 ..., period latch+1), a stopping timer can stay at 0, and starting a
+//!   timer that stands at 0 underflows in tick N+2.
+//! * Load: lasts two ticks (counter = latch, no decrement, no zero detection in the second one).
+//!   An underflow loads in its own tick and the next. Force load (CR bit 4) and a high-byte
+//!   latch write while stopped load in ticks N+2 and N+3; the first of these still decrements
+//!   and detects an underflow before the load wins.
+//! * One-shot: the mode used at an underflow is CR bit 3 now OR as of the previous tick
+//!   (setting acts at once, clearing one cycle late). It clears START and the count pipeline.
+//! * ICR: the flag is visible in the tick of the underflow. IR (bit 7, IRQ line) is set one tick
+//!   later from flags & mask, where the mask is the one written before the previous tick (a
+//!   mask write at M acts at M+2). Only reading ICR clears IR; a read in the flag's own cycle
+//!   returns the flag without bit 7 and no IRQ follows.
+//! * Timer B bug (old 6526): an ICR read in the cycle before a timer B underflow lets the flag
+//!   raise IR as usual, but the flag itself is cleared one cycle later (ICR then reads $80).
+//! * Timer B counting timer A underflows / CNT edges: the event enters the count pipeline in
+//!   the tick of the underflow (edge), the decrement follows two ticks later.
+//! * PB6/PB7: pulse = high for the tick of the underflow. Toggle flips on underflow; START 0->1
+//!   sets it high at once and again in tick N+2 (winning over an underflow in that tick).
 //! * TOD: pin pulses (50/60 Hz, `set_tod_hz`) are derived from the 985248 Hz clock by an integer
 //!   accumulator (acc += hz; pulse when acc >= 985248). CRA bit 7 selects 5 or 6 pulses per tenth.
 //! * SDR output: each timer A underflow is one CNT edge (falling on odd, rising on even), 16
@@ -44,15 +47,20 @@ struct Timer {
     /// count pipeline: `p1` = sampled START & event, `p2` = one cycle later; decrement on `p2`
     p1: bool,
     p2: bool,
-    /// force load pipeline (first load in the second tick after the write)
+    /// force load pipeline (load in the second tick after the write)
     fl1: bool,
     fl2: bool,
-    /// load again in the next tick (a load always lasts two cycles)
+    /// second load cycle: a load always lasts two cycles
     ld2: bool,
+    /// one-shot bit as sampled in the previous tick: setting it acts at once, clearing it one cycle late
+    os: bool,
+    /// START 0->1 sets the toggle output high, and again two ticks later (wins over an underflow)
+    ts1: bool,
+    ts2: bool,
     toggle: bool,
     pulse: bool,
 }
-impl_snap!(Timer { cnt, latch, cr, p1, p2, fl1, fl2, ld2, toggle, pulse });
+impl_snap!(Timer { cnt, latch, cr, p1, p2, fl1, fl2, ld2, os, ts1, ts2, toggle, pulse });
 
 impl Timer {
     /// One cycle. `event`: count event of this cycle. Returns true on underflow.
@@ -62,29 +70,38 @@ impl Timer {
         self.p2 = self.p1;
         self.p1 = self.cr & 1 != 0 && event;
         self.pulse = false;
-        let load = self.fl2 || self.ld2;
-        self.ld2 = self.fl2;
+        let ts = std::mem::take(&mut self.ts2);
+        self.ts2 = std::mem::take(&mut self.ts1);
+        self.toggle |= ts;
+        let one_shot = self.os || self.cr & 8 != 0;
+        self.os = self.cr & 8 != 0;
+        let force = self.fl2;
         self.fl2 = self.fl1;
         self.fl1 = false;
-        if load {
+        if std::mem::take(&mut self.ld2) {
+            // second load cycle: counter held at the latch, no zero detection
             self.cnt = self.latch;
+            self.ld2 = force;
             return false;
         }
         if count && self.cnt != 0 {
             self.cnt -= 1;
         }
-        if self.cnt != 0 || !self.p2 {
+        // underflow: counter is zero while another count is on its way
+        let uf = self.cnt == 0 && self.p2;
+        if uf || force {
+            self.cnt = self.latch;
+            self.ld2 = true;
+        }
+        if !uf {
             return false;
         }
-        // underflow: counter is zero and another count is on its way
-        self.cnt = self.latch;
-        self.ld2 = true;
-        if self.cr & 8 != 0 {
+        if one_shot {
             self.cr &= !1;
             self.p1 = false;
             self.p2 = false;
         }
-        self.toggle = !self.toggle;
+        self.toggle = !self.toggle || ts;
         self.pulse = true;
         true
     }
@@ -98,6 +115,7 @@ impl Timer {
         let new = val & !0x10;
         if new & 1 != 0 && self.cr & 1 == 0 {
             self.toggle = true;
+            self.ts1 = true;
         }
         self.cr = new;
     }
@@ -112,7 +130,8 @@ pub struct Cia {
     icr_data: u8,
     icr_mask: u8,
     irq_line: bool,
-    hold: bool,
+    /// mask as seen by the interrupt logic: a mask write acts one cycle late
+    mask_eff: u8,
     rd_hist: u8,
     flag_low: bool,
     cnt_level: bool,
@@ -138,7 +157,7 @@ pub struct Cia {
     tod_hz: u32,
 }
 impl_snap!(Cia {
-    pr, ddr, ta, tb, icr_data, icr_mask, irq_line, hold, rd_hist, flag_low, cnt_level, cnt_edge, sp_in,
+    pr, ddr, ta, tb, icr_data, icr_mask, irq_line, mask_eff, rd_hist, flag_low, cnt_level, cnt_edge, sp_in,
     sdr, shift, tx_buf, tx_cnt, cnt_out, sp_out, rx_shift, rx_cnt,
     tod, alarm, tlatch, latched, tod_stop, tod_div, tod_acc, tod_hz
 });
@@ -186,12 +205,17 @@ impl Cia {
 
     pub fn tick(&mut self) {
         // IR (ICR bit 7, IRQ line) follows flags & mask one cycle later.
-        if self.icr_data & self.icr_mask & 0x1f != 0 {
+        if self.icr_data & self.mask_eff & 0x1f != 0 {
             self.irq_line = true;
         }
+        self.mask_eff = self.icr_mask;
+        // Timer B bug (old 6526): the flag of the previous tick has raised IR but is gone now.
+        if self.rd_hist & 2 != 0 {
+            self.icr_data &= !2;
+        }
+        // bit 0: ICR was read in the cycle before this tick
         let prev = self.rd_hist & 1 != 0;
-        let prev2 = self.rd_hist & 2 != 0;
-        self.rd_hist = (self.rd_hist << 1) & 3;
+        self.rd_hist = 0;
 
         let edge = std::mem::take(&mut self.cnt_edge);
         let ev_a = if self.ta.cr & 0x20 != 0 { edge } else { true };
@@ -205,16 +229,16 @@ impl Cia {
         let uf_b = self.tb.step(ev_b);
 
         let mut set = 0u8;
-        let _ = prev2;
         if uf_a {
             set |= 1;
             if self.ta.cr & 0x40 != 0 && self.tx_step() { set |= 8; }
         }
         if uf_b {
+            set |= 2;
             if prev {
-                // timer B bug: flag lost
-            } else {
-                set |= 2;
+                // Timer B bug: an ICR read in the cycle before the underflow lets the flag
+                // raise IR, but the flag itself is cleared one cycle later.
+                self.rd_hist |= 2;
             }
         }
         if edge && self.ta.cr & 0x40 == 0 {
@@ -242,11 +266,6 @@ impl Cia {
         }
 
         self.icr_data |= set;
-    }
-
-    fn line_off(&mut self) {
-        self.irq_line = false;
-        self.hold = false;
     }
 
     /// One serial output step on a timer A underflow. Returns true when a byte is complete.
@@ -367,7 +386,6 @@ impl Cia {
             13 => {
                 self.icr_data = 0;
                 self.irq_line = false;
-                self.hold = false;
                 self.rd_hist |= 1;
             }
             _ => {}
@@ -445,136 +463,210 @@ mod tests {
     fn cnt_a(c: &Cia) -> u16 { pk(c, 4) as u16 | (pk(c, 5) as u16) << 8 }
     fn cnt_b(c: &Cia) -> u16 { pk(c, 6) as u16 | (pk(c, 7) as u16) << 8 }
 
+    // Expectations below come from hardware-derived test programs (VICE testprogs:
+    // CIA/timerbasics, Lorenz cia1ta/cia1tb/imr, CIA/reload0, CIA/cia-timer).
+
     #[test]
-    fn start_delay_first_decrement_two_cycles_after_write() {
+    fn start_delay_first_decrement_three_cycles_after_write() {
         let mut c = Cia::new();
-        set_latch_a(&mut c, 10);
-        // hi write while stopped loads the counter in the next tick.
-        c.tick();
+        set_latch_a(&mut c, 10); // hi write while stopped: load in the 2nd and 3rd tick
+        ticks(&mut c, 2);
         assert_eq!(cnt_a(&c), 10);
         w(&mut c, CRA, 1); // cycle N
-        c.tick(); // N+1: START sampled
-        assert_eq!(cnt_a(&c), 10);
-        c.tick(); // N+2: first decrement
-        assert_eq!(cnt_a(&c), 9);
-        c.tick(); // N+3
-        assert_eq!(cnt_a(&c), 8);
+        let seq: Vec<u16> = (0..4).map(|_| { c.tick(); cnt_a(&c) }).collect();
+        assert_eq!(seq, vec![10, 10, 9, 8]); // N+1 .. N+4
     }
 
     #[test]
-    fn latch_write_while_stopped_loads_counter_only_on_high() {
-        let mut c = Cia::new();
-        w(&mut c, 4, 0x34);
-        c.tick();
-        assert_eq!(cnt_a(&c), 0); // low byte alone does not load
-        w(&mut c, 5, 0x12);
-        c.tick();
-        assert_eq!(cnt_a(&c), 0x1234);
-        // running: high write does not load
-        w(&mut c, CRA, 1);
-        ticks(&mut c, 3); // N+1 .. N+3 -> two decrements (N+2, N+3)
-        assert_eq!(cnt_a(&c), 0x1232);
-        w(&mut c, 5, 0x55); // N+4 (tick decrements to 0x1231, then the write)
-        c.tick(); // N+5
-        assert_eq!(cnt_a(&c), 0x1230);
-    }
-
-    #[test]
-    fn continuous_period_is_latch_plus_one() {
+    fn continuous_counter_never_shows_zero_period_latch_plus_one() {
+        // timerbasics: ... 2 1 L L L-1 ...
         let mut c = Cia::new();
         set_latch_a(&mut c, 3);
+        ticks(&mut c, 2);
         w(&mut c, CRA, 1); // N
-        // counter at N+k: k=1:3 2:2 3:1 4:0 5:3(underflow, flag) 6:2 7:1 8:0 9:3(underflow)
-        let exp = [3u16, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0, 3];
+        let mut vals = vec![];
         let mut flags = vec![];
-        for (i, e) in exp.iter().enumerate() {
+        for k in 1..=13 {
             c.tick();
-            assert_eq!(cnt_a(&c), *e, "k={}", i + 1);
+            vals.push(cnt_a(&c));
             if pk(&c, ICR) & 1 != 0 {
-                flags.push(i + 1);
+                flags.push(k);
                 c.read(ICR, 0, 0);
             }
         }
+        assert_eq!(vals, vec![3, 3, 2, 1, 3, 3, 2, 1, 3, 3, 2, 1, 3]);
         assert_eq!(flags, vec![5, 9, 13]);
+    }
+
+    #[test]
+    fn stop_lets_two_more_decrements_through_and_can_leave_zero() {
+        let mut c = Cia::new();
+        set_latch_a(&mut c, 3);
+        ticks(&mut c, 2);
+        w(&mut c, CRA, 1); // N
+        ticks(&mut c, 3); // N+3: 2
+        assert_eq!(cnt_a(&c), 2);
+        c.write(CRA, 0); // M = N+3
+        c.tick(); // M+1: 1
+        c.tick(); // M+2: 0, no further count pending -> no underflow (Lorenz cia1ta x100)
+        assert_eq!(cnt_a(&c), 0);
+        ticks(&mut c, 5);
+        assert_eq!(cnt_a(&c), 0);
+        assert_eq!(pk(&c, ICR), 0);
+        // restarting a zero counter underflows as soon as the count reaches the pipeline
+        c.write(4, 5); // latch low only: no load
+        w(&mut c, CRA, 1); // N'
+        c.tick(); // N'+1
+        assert_eq!(pk(&c, ICR), 0);
+        c.tick(); // N'+2: underflow, reload
+        assert_eq!((cnt_a(&c), pk(&c, ICR)), (5, 1));
+        c.tick(); // N'+3: second load cycle
+        assert_eq!(cnt_a(&c), 5);
+        c.tick();
+        assert_eq!(cnt_a(&c), 4);
     }
 
     #[test]
     fn one_shot_stops_after_underflow() {
         let mut c = Cia::new();
         set_latch_a(&mut c, 3);
+        ticks(&mut c, 2);
         w(&mut c, CRA, 0x09); // N, one-shot + start
-        ticks(&mut c, 4); // N+4: counter 0
-        assert_eq!(cnt_a(&c), 0);
-        assert_eq!(pk(&c, ICR) & 1, 0);
+        ticks(&mut c, 4); // N+4: 1
+        assert_eq!((cnt_a(&c), pk(&c, ICR)), (1, 0));
         c.tick(); // N+5: underflow, reload, START cleared
-        assert_eq!(cnt_a(&c), 3);
-        assert_eq!(pk(&c, ICR) & 1, 1);
-        assert_eq!(pk(&c, CRA), 0x08);
+        assert_eq!((cnt_a(&c), pk(&c, ICR), pk(&c, CRA)), (3, 1, 0x08));
         c.read(ICR, 0, 0);
         ticks(&mut c, 20);
-        assert_eq!(cnt_a(&c), 3);
-        assert_eq!(pk(&c, ICR), 0);
+        assert_eq!((cnt_a(&c), pk(&c, ICR)), (3, 0));
     }
 
     #[test]
-    fn stop_takes_effect_one_decrement_later() {
+    fn one_shot_bit_set_acts_at_once_cleared_one_cycle_late() {
+        // Lorenz cia1ta tests $0B and $19: mode written in the cycle before the underflow.
+        for (first, second, stopped) in [(0x01u8, 0x09u8, true), (0x09, 0x01, true)] {
+            let mut c = Cia::new();
+            set_latch_a(&mut c, 3);
+            ticks(&mut c, 2);
+            w(&mut c, CRA, first); // N, underflow at N+5
+            ticks(&mut c, 3);
+            w(&mut c, CRA, second); // N+4
+            c.tick(); // N+5
+            assert_eq!(pk(&c, ICR), 1);
+            assert_eq!(pk(&c, CRA) & 1 == 0, stopped, "{first:02x}->{second:02x}");
+        }
+        // cleared two cycles before: continuous
         let mut c = Cia::new();
-        set_latch_a(&mut c, 100);
-        w(&mut c, CRA, 1); // N
+        set_latch_a(&mut c, 3);
         ticks(&mut c, 2);
-        assert_eq!(cnt_a(&c), 99); // N+2
-        c.tick(); // N+3 -> 98
-        c.write(CRA, 0); // M = N+3
-        c.tick(); // M+1: still armed -> 97
-        assert_eq!(cnt_a(&c), 97);
-        ticks(&mut c, 5);
-        assert_eq!(cnt_a(&c), 97);
+        w(&mut c, CRA, 0x09);
+        ticks(&mut c, 2);
+        w(&mut c, CRA, 0x01); // N+3
+        ticks(&mut c, 2); // N+5
+        assert_eq!((pk(&c, ICR), pk(&c, CRA)), (1, 0x01));
     }
 
     #[test]
-    fn force_load_while_running() {
+    fn force_load_takes_two_cycles_and_still_sees_underflow() {
         let mut c = Cia::new();
         set_latch_a(&mut c, 100);
+        ticks(&mut c, 2);
         w(&mut c, CRA, 1);
         ticks(&mut c, 10);
         w(&mut c, 4, 50);
         w(&mut c, 5, 0); // running: no load
+        let before = cnt_a(&c);
         w(&mut c, CRA, 0x11); // M, force load + start
-        c.tick(); // M+1: load wins, no decrement
+        c.tick(); // M+1: still counting
+        assert_eq!(cnt_a(&c), before - 2);
+        c.tick(); // M+2: load
         assert_eq!(cnt_a(&c), 50);
-        c.tick(); // M+2
+        c.tick(); // M+3: load again
+        assert_eq!(cnt_a(&c), 50);
+        c.tick();
         assert_eq!(cnt_a(&c), 49);
         assert_eq!(pk(&c, CRA), 0x01); // strobe bit not stored
+
+        // a counter reaching zero in the force load cycle still underflows (Lorenz cia1ta $0D)
+        let mut c = Cia::new();
+        set_latch_a(&mut c, 4);
+        ticks(&mut c, 2);
+        w(&mut c, CRA, 1); // N: 1 at N+5, underflow at N+6
+        ticks(&mut c, 3);
+        w(&mut c, CRA, 0x11); // N+4: load at N+6
+        ticks(&mut c, 2);
+        assert_eq!((cnt_a(&c), pk(&c, ICR)), (4, 1));
     }
 
     #[test]
-    fn timer_b_cascade_counts_a_underflows() {
+    fn latch_zero_reloads_every_second_cycle_and_picks_up_new_latch() {
+        // CIA/reload0: latch written while a zero latch keeps underflowing.
+        let mut c = Cia::new();
+        ticks(&mut c, 2);
+        w(&mut c, CRA, 0x11); // S: force load 0, start
+        let mut uf = vec![];
+        for k in 1..=8 {
+            c.tick();
+            if pk(&c, ICR) & 1 != 0 {
+                uf.push(k);
+                c.read(ICR, 0, 0);
+            }
+            if k == 8 {
+                c.write(4, 0x14); // S+8
+            }
+        }
+        assert_eq!(uf, vec![2, 4, 6, 8]);
+        w(&mut c, 7, 0); // filler
+        ticks(&mut c, 3); // S+12
+        c.write(CRA, 0); // stop at S+12
+        ticks(&mut c, 4); // S+16
+        assert_eq!(cnt_a(&c), 0x0f);
+    }
+
+    #[test]
+    fn latch_write_while_stopped_loads_counter_only_on_high() {
+        let mut c = Cia::new();
+        w(&mut c, 4, 0x34);
+        ticks(&mut c, 3);
+        assert_eq!(cnt_a(&c), 0); // low byte alone does not load
+        w(&mut c, 5, 0x12);
+        ticks(&mut c, 2);
+        assert_eq!(cnt_a(&c), 0x1234);
+        w(&mut c, CRA, 1);
+        ticks(&mut c, 4); // N+1 .. N+4 -> two decrements
+        assert_eq!(cnt_a(&c), 0x1232);
+        w(&mut c, 5, 0x55); // running: high write does not load
+        ticks(&mut c, 3);
+        assert_eq!(cnt_a(&c), 0x122e);
+    }
+
+    #[test]
+    fn timer_b_cascade_counts_a_underflows_two_cycles_later() {
         let mut c = Cia::new();
         set_latch_a(&mut c, 2); // period 3
         set_latch_b(&mut c, 5);
-        c.tick();
-        w(&mut c, CRB, 0x41); // N: B start, count A underflows
-        w(&mut c, CRA, 0x01); // N+1 -> A start sampled at N+2
-        // A: start at N'=N+1: dec N+3 (2->1), N+4 (1->0), underflow N+5 (reload 2), then every 3.
-        // B decrements one tick after each A underflow: N+6, N+9, N+12, N+15, N+18; underflow at N+21.
-        let mut b_vals = vec![];
-        let mut flag_b = None;
-        for k in 2..=22 {
+        ticks(&mut c, 2);
+        w(&mut c, CRB, 0x41); // B start, count A underflows
+        w(&mut c, CRA, 0x01); // N
+        // A: 2 2 1 uf(N+4) 2 1 uf(N+7) ...; B decrements two ticks after each A underflow.
+        let mut a_uf = vec![];
+        let mut b_dec = vec![];
+        let mut last_b = cnt_b(&c);
+        for k in 1..=30 {
             c.tick();
-            b_vals.push((k, cnt_b(&c)));
-            if flag_b.is_none() && pk(&c, ICR) & 2 != 0 { flag_b = Some(k); }
+            if pk(&c, ICR) & 1 != 0 {
+                a_uf.push(k);
+            }
+            if cnt_b(&c) != last_b {
+                b_dec.push((k, cnt_b(&c)));
+                last_b = cnt_b(&c);
+            }
+            if pk(&c, ICR) & 3 != 0 {
+                c.read(ICR, 0, 0);
+            }
         }
-        let at = |k: u32| b_vals.iter().find(|x| x.0 == k).unwrap().1;
-        assert_eq!(at(5), 5);
-        assert_eq!(at(6), 4);
-        assert_eq!(at(8), 4);
-        assert_eq!(at(9), 3);
-        assert_eq!(at(12), 2);
-        assert_eq!(at(15), 1);
-        assert_eq!(at(18), 0);
-        assert_eq!(at(20), 0);
-        assert_eq!(flag_b, Some(21));
-        assert_eq!(at(21), 5); // reloaded
+        assert_eq!(&a_uf[..4], &[4, 7, 10, 13]);
+        assert_eq!(&b_dec[..4], &[(6, 4), (9, 3), (12, 2), (15, 1)]);
     }
 
     #[test]
@@ -585,10 +677,11 @@ mod tests {
         ticks(&mut c, 20);
         assert_eq!(cnt_a(&c), 3); // CNT pulled high, no edges
         c.set_cnt(false);
-        c.tick();
+        ticks(&mut c, 3);
         assert_eq!(cnt_a(&c), 3); // falling edge ignored
         c.set_cnt(true);
-        c.tick(); // edge consumed, decrement armed
+        c.tick(); // edge sampled
+        c.tick();
         assert_eq!(cnt_a(&c), 3);
         c.tick(); // decrement
         assert_eq!(cnt_a(&c), 2);
@@ -610,41 +703,55 @@ mod tests {
         assert!(cnt_b(&c) < 9);
     }
 
-    #[test]
-    fn irq_line_one_cycle_after_flag_and_read_clears() {
+    /// Timer A (latch 3) started at N underflows in tick N+5.
+    fn a_setup(mask: u8) -> Cia {
         let mut c = Cia::new();
         set_latch_a(&mut c, 3);
-        w(&mut c, ICR, 0x81);
+        w(&mut c, ICR, mask);
         w(&mut c, CRA, 1); // N
+        c
+    }
+
+    #[test]
+    fn irq_line_one_cycle_after_flag_and_read_clears() {
+        let mut c = a_setup(0x81);
         ticks(&mut c, 4); // N+4
         assert!(!c.irq());
-        c.tick(); // N+5 flag
-        assert_eq!(pk(&c, ICR), 0x81);
+        c.tick(); // N+5 flag, bit 7 and line one cycle later
+        assert_eq!(pk(&c, ICR), 0x01);
         assert!(!c.irq());
-        c.tick(); // N+6 line
+        c.tick(); // N+6
         assert!(c.irq());
         assert_eq!(c.read(ICR, 0, 0), 0x81);
         assert!(!c.irq());
         assert_eq!(pk(&c, ICR), 0);
         c.tick();
         assert!(!c.irq());
+
+        // timerbasics/test.s: a read in the cycle of the flag returns $01 and no IRQ follows
+        let mut c = a_setup(0x81);
+        ticks(&mut c, 5);
+        assert_eq!(c.read(ICR, 0, 0), 0x01);
+        ticks(&mut c, 3);
+        assert!(!c.irq());
+        assert_eq!(pk(&c, ICR), 0);
     }
 
     #[test]
-    fn mask_write_delay() {
-        let mut c = Cia::new();
-        set_latch_a(&mut c, 0);
-        w(&mut c, CRA, 0x09);
-        ticks(&mut c, 4);
+    fn mask_write_acts_two_cycles_later_and_does_not_clear_ir() {
+        // Lorenz imr
+        let mut c = a_setup(0x7f);
+        ticks(&mut c, 5);
         assert_eq!(pk(&c, ICR), 1);
-        assert!(!c.irq()); // mask 0
-        w(&mut c, ICR, 0x81); // cycle M
-        assert!(!c.irq());
+        w(&mut c, ICR, 0x81); // M
         c.tick(); // M+1
+        assert!(!c.irq());
+        c.tick(); // M+2
         assert!(c.irq());
-        w(&mut c, ICR, 0x01); // clear mask at K
-        assert!(c.irq()); // line still up until next tick
-        c.tick();
+        w(&mut c, ICR, 0x01); // clearing the mask keeps IR until ICR is read
+        ticks(&mut c, 3);
+        assert!(c.irq());
+        assert_eq!(c.read(ICR, 0, 0), 0x81);
         assert!(!c.irq());
     }
 
@@ -658,58 +765,31 @@ mod tests {
     }
 
     #[test]
-    fn timer_b_read_race_control_and_bug() {
+    fn timer_b_bug_read_before_underflow_leaves_ir_without_flag() {
         // control: no read -> flag at N+5, line at N+6
         let mut c = b_setup();
+        ticks(&mut c, 5);
+        assert_eq!(pk(&c, ICR), 0x02);
+        c.tick();
+        assert!(c.irq());
+        assert_eq!(pk(&c, ICR), 0x82);
+
+        // CIA/cia-timer (old CIA): read in cycle N+4 -> IRQ follows, but ICR reads $80
+        let mut c = b_setup();
         ticks(&mut c, 4);
-        c.tick();
-        assert_eq!(pk(&c, ICR), 0x82);
-        c.tick();
-        assert!(c.irq());
-
-        // read in cycle N+4 (counter shows 0): flag lost
-        let mut c = b_setup();
-        ticks(&mut c, 3);
-        c.tick(); // N+4
-        assert_eq!(cnt_b(&c), 0);
         c.read(ICR, 0, 0);
-        c.tick(); // N+5: underflow, flag lost
-        assert_eq!(cnt_b(&c), 3);
-        assert_eq!(pk(&c, ICR), 0);
-        ticks(&mut c, 3); // N+8
-        assert!(!c.irq());
-        c.tick(); // N+9: next underflow works normally
-        assert_eq!(pk(&c, ICR), 0x82);
-
-        // read in cycle N+3 ("just before"): flag kept, line one cycle later (N+7)
-        let mut c = b_setup();
-        ticks(&mut c, 2);
-        c.tick(); // N+3
-        c.read(ICR, 0, 0);
-        c.tick(); // N+4
         c.tick(); // N+5
-        assert_eq!(pk(&c, ICR), 0x82);
         c.tick(); // N+6
-        assert!(!c.irq());
-        c.tick(); // N+7
         assert!(c.irq());
-    }
+        assert_eq!(c.read(ICR, 0, 0), 0x80);
 
-    #[test]
-    fn timer_a_read_before_flag_delays_line() {
-        let mut c = Cia::new();
-        set_latch_a(&mut c, 3);
-        w(&mut c, ICR, 0x81);
-        w(&mut c, CRA, 1); // N
-        ticks(&mut c, 3);
-        c.tick(); // N+4
+        // timer A is not affected
+        let mut c = a_setup(0x81);
+        ticks(&mut c, 4);
         c.read(ICR, 0, 0);
-        c.tick(); // N+5 flag kept
-        assert_eq!(pk(&c, ICR), 0x81);
-        c.tick(); // N+6
-        assert!(!c.irq());
-        c.tick(); // N+7
+        ticks(&mut c, 2);
         assert!(c.irq());
+        assert_eq!(c.read(ICR, 0, 0), 0x81);
     }
 
     #[test]
@@ -957,6 +1037,9 @@ mod tests {
         assert_eq!(c.peek(ICR, 0, 0), 0x10);
         assert_eq!(c.peek(ICR, 0, 0), 0x10);
         c.write(ICR, 0x90);
+        c.tick();
+        assert_eq!(c.peek(ICR, 0, 0), 0x10); // bit 7 follows the mask write two cycles later
+        c.tick();
         assert_eq!(c.peek(ICR, 0, 0), 0x90);
         assert_eq!(c.read(ICR, 0, 0), 0x90);
         assert_eq!(c.read(ICR, 0, 0), 0);
