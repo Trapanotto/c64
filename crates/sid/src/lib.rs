@@ -29,6 +29,12 @@ const NOISE_DELAY: u32 = 2;
 /// Cycles the test bit must be held before the noise register is fully reset to ones.
 const TEST_RESET_CYCLES: u32 = 1 << 20;
 
+/// Cycles between a gate write and the envelope generator reacting.
+const ENV_GATE_DELAY: u8 = 4;
+
+/// Cycles the ENV3 readout lags the envelope counter.
+const ENV_READ_DELAY: usize = 0;
+
 const NA: usize = 96; // stage A taps (at 985 kHz)
 const DEC: u8 = 8; // stage A decimation
 const NB: usize = 128; // stage B taps (at 123 kHz)
@@ -91,10 +97,14 @@ struct Voice {
     acc_prev: u32,
     npipe: u8,
     test_cnt: u32,
+    gate_cnt: u8,
+    gate_val: bool,
+    env_d: [u8; 3],
+    fix_rate: u8,
 }
 impl_snap!(Voice {
     acc, shift, freq, pw, ctrl, ad, sr, env, state, rate_counter, rate_period, exp_counter,
-    exp_period, hold_zero, wave, hold, hold_stamp, msb_pull, acc_prev, npipe, test_cnt
+    exp_period, hold_zero, wave, hold, hold_stamp, msb_pull, acc_prev, npipe, test_cnt, gate_cnt, gate_val, env_d, fix_rate
 });
 
 impl Voice {
@@ -123,11 +133,10 @@ impl Voice {
     fn write_ctrl(&mut self, val: u8) {
         let old = self.ctrl;
         self.ctrl = val;
-        if val & 1 != 0 && old & 1 == 0 {
-            self.state = 0;
-            self.hold_zero = false;
-        } else if val & 1 == 0 && old & 1 != 0 {
-            self.state = 2;
+        if (val ^ old) & 1 != 0 {
+            // the gate takes effect inside the envelope generator a few cycles later
+            self.gate_cnt = ENV_GATE_DELAY;
+            self.gate_val = val & 1 != 0;
         }
         self.update_rate();
         if val & 8 != 0 && old & 8 == 0 {
@@ -143,6 +152,32 @@ impl Voice {
 
     #[inline]
     fn env_tick(&mut self) {
+        match self.fix_rate {
+            2 => {
+                // one cycle after the gate: rate select still points at the decay rate
+                self.rate_period = RATE_PERIOD[(self.ad & 15) as usize];
+                self.fix_rate = 1;
+            }
+            1 => {
+                self.fix_rate = 0;
+                self.update_rate();
+            }
+            _ => {}
+        }
+        if self.gate_cnt != 0 {
+            self.gate_cnt -= 1;
+            if self.gate_cnt == 0 {
+                if self.gate_val {
+                    self.state = 0;
+                    self.hold_zero = false;
+                    self.update_rate();
+                    self.fix_rate = 2;
+                } else {
+                    self.state = 2;
+                    self.update_rate();
+                }
+            }
+        }
         self.rate_counter += 1;
         if self.rate_counter & 0x8000 != 0 {
             // 15-bit LFSR counter has 2^15-1 states: wrap skips state 0. This wrap is
@@ -255,8 +290,8 @@ impl Voice {
 fn combined(and: u16, m8580: bool) -> u16 {
     let nb = (and << 1) | (and >> 1);
     if m8580 {
-        // keep isolated bits only if the MSB side is set too
-        and & (nb | (and >> 2)) & 0xfff
+        // 8580: combined waveforms are close to the plain AND
+        and & 0xfff
     } else {
         and & nb & 0xfff
     }
@@ -552,6 +587,7 @@ impl Sid {
                 v.shift = noise_next(v.shift);
             }
             v.npipe &= (1 << NOISE_DELAY) - 1;
+            v.env_d = [v.env, v.env_d[0], v.env_d[1]];
             v.env_tick();
         }
         for i in 0..3 {
@@ -648,7 +684,7 @@ impl Sid {
             0x19 => self.paddle_x,
             0x1a => self.paddle_y,
             0x1b => (self.v[2].wave >> 4) as u8,
-            0x1c => self.v[2].env,
+            0x1c => self.env3(),
             _ => {
                 if self.cycle.wrapping_sub(self.bus_stamp) < self.bus_ttl {
                     self.bus
@@ -660,7 +696,13 @@ impl Sid {
     }
 
     pub fn read(&mut self, reg: u8) -> u8 {
-        self.peek(reg)
+        let v = self.peek(reg);
+        // a read drives the data bus too; write-only registers then return that value
+        if matches!(reg & 0x1f, 0x19..=0x1c) {
+            self.bus = v;
+            self.bus_stamp = self.cycle;
+        }
+        v
     }
 
     pub fn write(&mut self, reg: u8, val: u8) {
@@ -701,6 +743,14 @@ impl Sid {
             }
             0x18 => self.mode_vol = val,
             _ => {}
+        }
+    }
+
+    fn env3(&self) -> u8 {
+        let v = &self.v[2];
+        match ENV_READ_DELAY {
+            0 => v.env,
+            n => v.env_d[n - 1],
         }
     }
 
