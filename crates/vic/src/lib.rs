@@ -611,8 +611,13 @@ impl Vic {
         if line == 0x30 && r11 & 0x10 != 0 {
             self.den_latch = true;
         }
+        let was_bad = self.bad;
         self.bad = self.den_latch && (0x30..=0xf7).contains(&line) && (line as u8 & 7) == r11 & 7;
-        if self.bad {
+        // a bad line condition switches to display state at the end of the
+        // cycle in which it arises: the g-access of that cycle is still an
+        // idle access (dmadelay test1-2a-18)
+        let new_bad = self.bad && !was_bad;
+        if self.bad && !new_bad {
             self.display = true;
         }
         self.g_fetched = false;
@@ -661,7 +666,7 @@ impl Vic {
                         self.display = false;
                     }
                 }
-                if self.display {
+                if self.display || self.bad {
                     self.rc = (self.rc + 1) & 7;
                 }
             }
@@ -710,6 +715,9 @@ impl Vic {
             }
         }
 
+        if new_bad {
+            self.display = true;
+        }
     }
 
     // ------------------------------------------------------------------ pixels
