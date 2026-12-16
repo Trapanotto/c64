@@ -164,25 +164,33 @@ pub mod err {
     pub const NOT_READY: u8 = 0x0F; // 74
 }
 
+/// Gap after each data block per speed zone (VICE disk_image_gap_size); the rest of the track is
+/// filled with $55 at its end.
+pub const ZONE_GAP: [usize; 4] = [9, 12, 17, 8];
+/// Gap between header and data block.
+pub const HEADER_GAP: usize = 9;
+
 /// Encodes one standard track (1-based) from sector data; `errors` per sector (D64 codes).
+/// Layout and error emulation as VICE (gcr_convert_sector_to_GCR): 20 header with ID $FF,
+/// 21 no syncs, 22 data block ID $00 (data still readable), 23/27 inverted checksums, 29 ID1
+/// inverted. All other codes (24, 25, 26, 28, 74, ...) leave the sector intact.
+/// Sector 0 starts at the beginning of the data; see `d64_to_disk` for the track skew.
 pub fn encode_track(track: u8, sectors: &[[u8; 256]], errors: &[u8], id: (u8, u8)) -> Track {
     let zone = zone_for_track(track);
     let total = ZONE_BYTES[zone as usize];
-    let n = sectors.len();
-    let per = 5 + 10 + 9 + 5 + 325;
-    let gap = if n > 0 { total.saturating_sub(n * per) / n } else { 0 };
+    let gap = ZONE_GAP[zone as usize];
     let mut b = TrackBuilder { out: Vec::with_capacity(total) };
     for (s, data) in sectors.iter().enumerate() {
         let e = errors.get(s).copied().unwrap_or(err::OK);
-        let sync = if e == err::NO_SYNC || e == err::NOT_READY { 0x55 } else { 0xFF };
-        let (mut id1, mut id2) = id;
-        if e == err::ID_MISMATCH { id1 ^= 0xFF; id2 ^= 0xFF; }
-        let mut chk = s as u8 ^ track ^ id2 ^ id1;
+        let sync = if e == err::NO_SYNC { 0x55 } else { 0xFF };
+        let (id1, id2) = id;
+        let idm = if e == err::ID_MISMATCH { 0xFF } else { 0 };
+        let mut chk = s as u8 ^ track ^ id2 ^ id1 ^ idm;
         if e == err::HEADER_CHECKSUM { chk ^= 0xFF; }
-        let mark = if e == err::HEADER_NOT_FOUND { 0x00 } else { 0x08 };
+        let mark = if e == err::HEADER_NOT_FOUND { 0xFF } else { 0x08 };
         b.fill(sync, 5);
-        b.put(&gcr_encode(&[mark, chk, s as u8, track, id2, id1, 0x0F, 0x0F]));
-        b.fill(0x55, 9);
+        b.put(&gcr_encode(&[mark, chk, s as u8, track, id2, id1 ^ idm, 0x0F, 0x0F]));
+        b.fill(0x55, HEADER_GAP);
         b.fill(sync, 5);
         let mut blk = Vec::with_capacity(260);
         blk.push(if e == err::DATA_NOT_FOUND { 0x00 } else { 0x07 });
@@ -190,12 +198,11 @@ pub fn encode_track(track: u8, sectors: &[[u8; 256]], errors: &[u8], id: (u8, u8
         let mut dchk = data.iter().fold(0u8, |a, &x| a ^ x);
         if e == err::DATA_CHECKSUM { dchk ^= 0xFF; }
         blk.extend_from_slice(&[dchk, 0, 0]);
-        let mut g = gcr_encode(&blk);
-        if e == err::DECODE { for x in &mut g[10..15] { *x = 0; } }
-        b.put(&g);
+        b.put(&gcr_encode(&blk));
         b.fill(0x55, gap);
     }
-    let rest = total.saturating_sub(b.out.len());
+    b.out.truncate(total);
+    let rest = total - b.out.len();
     b.fill(0x55, rest);
     Track { data: b.out, speed: zone }
 }
@@ -220,6 +227,9 @@ pub fn d64_to_disk(data: &[u8]) -> Result<Disk, DiskError> {
     let bam = sector_index(18, 0) * 256;
     let id = (data[bam + 0xA2], data[bam + 0xA3]);
     let mut disk = Disk::default();
+    // Track skew as a DOS format produces it (VICE fsimage_read_dxx_image): each track starts
+    // where the head is after writing the previous one plus the time for the step.
+    let mut skew = 0usize;
     for t in 1..=tracks {
         let n = sectors_per_track(t) as usize;
         let first = sector_index(t, 0);
@@ -229,7 +239,14 @@ pub fn d64_to_disk(data: &[u8]) -> Result<Disk, DiskError> {
             secs[s].copy_from_slice(&data[(first + s) * 256..(first + s + 1) * 256]);
             if has_err { errs[s] = data[total * 256 + first + s]; }
         }
-        disk.tracks[(t as usize - 1) * 2] = encode_track(t, &secs, &errs, id);
+        let mut tr = encode_track(t, &secs, &errs, id);
+        let size = tr.data.len();
+        let gap = ZONE_GAP[zone_for_track(t) as usize];
+        skew += n * (10 + HEADER_GAP + 5 + 325 + 5 + gap) - gap;
+        skew += size * 100 / 270;
+        skew %= size;
+        tr.data.rotate_right(skew);
+        disk.tracks[(t as usize - 1) * 2] = tr;
     }
     Ok(disk)
 }
@@ -450,13 +467,44 @@ mod tests {
 
     #[test]
     fn unreadable_errors_export_none() {
-        for code in [err::HEADER_NOT_FOUND, err::NO_SYNC, err::DATA_NOT_FOUND, err::DECODE] {
+        for code in [err::HEADER_NOT_FOUND, err::NO_SYNC, err::DATA_NOT_FOUND] {
             let mut d = make_d64(35, true);
             let n = total_secs(35);
             d[n * 256 + 100] = code;
             let disk = load_image(&d).unwrap();
             assert!(disk_to_d64(&disk).is_none(), "code {code}");
         }
+    }
+
+    #[test]
+    fn error_codes_as_vice() {
+        // scanner35e: codes VICE cannot represent (24, 74, ...) leave the sector readable.
+        let n = total_secs(35);
+        let mut d = make_d64(35, false);
+        let mut e = vec![err::OK; n];
+        for (i, code) in [err::DECODE, err::NOT_READY, 7, 8, 10, 12].into_iter().enumerate() { e[i * 3] = code; }
+        d.extend(e);
+        let disk = load_image(&d).unwrap();
+        assert_eq!(disk_to_d64(&disk).unwrap(), make_d64(35, false));
+    }
+
+    #[test]
+    fn d64_tracks_are_skewed() {
+        // skew1: like a DOS format, sector 0 of each track starts at a different angle.
+        let disk = load_image(&make_d64(35, false)).unwrap();
+        let mut starts = vec![];
+        for t in 1..=35u8 {
+            let tr = &disk.tracks[(t as usize - 1) * 2];
+            let p = find_syncs(tr).into_iter().find(|&p| {
+                let h = gcr_decode(&tr.read_bytes(p, 10)).unwrap();
+                h[0] == 0x08 && h[2] == 0
+            }).unwrap();
+            starts.push(p as f64 / tr.len_bits() as f64);
+        }
+        // Track 1: 21 sectors of 362 bytes minus the last gap, plus 100/270 of a revolution.
+        let t1 = ((21 * 362 - 8 + 7692 * 100 / 270) % 7692 + 5) as f64 * 8.0 / 61536.0;
+        assert!((starts[0] - t1).abs() < 0.001, "{} {t1}", starts[0]);
+        assert!(starts.windows(2).all(|w| (w[0] - w[1]).abs() > 0.01));
     }
 
     #[test]

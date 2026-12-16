@@ -73,7 +73,8 @@ fn build_rom(code: &[u8], tables: &[(u16, &[u8])], irq: Option<u16>) -> Vec<u8> 
 /// Common init: motor on, LED on, phase 3, zone 2 (track 18), SOE high, read mode, PA latching.
 fn init(a: &mut Asm) {
     a.b(&[SEI, CLD]).imm(LDX_I, 0xFF).b(&[TXS]);
-    a.imm(LDA_I, 0x4F).abs(STA_A, 0x1C00).imm(LDA_I, 0x6F).abs(STA_A, 0x1C02);
+    // Motor on, stepper coil 2 = the head position on track 18 (half track 36).
+    a.imm(LDA_I, 0x4E).abs(STA_A, 0x1C00).imm(LDA_I, 0x6F).abs(STA_A, 0x1C02);
     a.imm(LDA_I, 0xEE).abs(STA_A, 0x1C0C);
     a.imm(LDA_I, 0x01).abs(STA_A, 0x1C0B);
 }
@@ -248,25 +249,27 @@ fn wps_changes_on_disk_swap() {
 fn stepper_moves_head() {
     let mut a = Asm::new(0xC000);
     init(&mut a);
-    // up 4 half tracks: phases 0,1,2,3
-    for v in [0x4C, 0x4D, 0x4E, 0x4F] { a.imm(LDA_I, v).abs(STA_A, 0x1C00); }
+    // Each phase is held ~2600 cycles (two LDX #0/DEX/BNE loops), longer than the head needs.
+    const WAIT: [u8; 10] = [0xA2, 0x00, 0xCA, 0xD0, 0xFD, 0xA2, 0x00, 0xCA, 0xD0, 0xFD];
+    // up 4 half tracks: phases 3,0,1,2 (head starts on coil 2)
+    for v in [0x4F, 0x4C, 0x4D, 0x4E] { a.imm(LDA_I, v).abs(STA_A, 0x1C00).b(&WAIT); }
     a.imm(LDA_I, 1).abs(STA_A, 0x0310);
-    // down 6: 2,1,0,3,2,1
-    for v in [0x4E, 0x4D, 0x4C, 0x4F, 0x4E, 0x4D] { a.imm(LDA_I, v).abs(STA_A, 0x1C00); }
+    // down 6: 1,0,3,2,1,0
+    for v in [0x4D, 0x4C, 0x4F, 0x4E, 0x4D, 0x4C] { a.imm(LDA_I, v).abs(STA_A, 0x1C00).b(&WAIT); }
     a.imm(LDA_I, 1).abs(STA_A, 0x0311);
     // motor off (bit 2 clear): phase changes are ignored
-    for v in [0x48, 0x49, 0x4A, 0x4B, 0x48] { a.imm(LDA_I, v).abs(STA_A, 0x1C00); }
+    for v in [0x48, 0x49, 0x4A, 0x4B, 0x48] { a.imm(LDA_I, v).abs(STA_A, 0x1C00).b(&WAIT); }
     a.imm(LDA_I, 1).abs(STA_A, 0x0312);
     a.l("loop").jmp("loop");
     let rom = build_rom(&a.finish(), &[], None);
     let mut d = Drive::new();
     d.set_rom(&rom);
     assert_eq!(d.half_track(), 36);
-    run_until(&mut d, 0x0310, 1000);
+    run_until(&mut d, 0x0310, 20_000);
     assert_eq!(d.half_track(), 40);
-    run_until(&mut d, 0x0311, 1000);
+    run_until(&mut d, 0x0311, 30_000);
     assert_eq!(d.half_track(), 34);
-    run_until(&mut d, 0x0312, 1000);
+    run_until(&mut d, 0x0312, 30_000);
     assert_eq!(d.half_track(), 34);
     assert!(!d.motor());
 }
@@ -327,7 +330,7 @@ fn memory_map_mirrors() {
     let mut d = Drive::new();
     d.set_rom(&rom);
     run_until(&mut d, 0x0310, 1000);
-    assert_eq!(d.peek(0x0923), 0x5A);
+    assert_eq!(d.peek(0x2123), 0x5A); // RAM mirror (A13); $0800-$17FF is open bus
     assert_eq!(d.peek(0x0245), 0x77);
     assert_eq!(d.peek(0x1C03), 0x3F); // VIA2 DDRA via mirror $1F83
     assert_eq!(d.peek(0x8000), d.peek(0xC000));
@@ -346,7 +349,7 @@ fn snapshot_determinism() {
     // Reader ROM looping forever over the disk; plus noise from an unformatted half track.
     let mut a = Asm::new(0xC000);
     init(&mut a);
-    a.imm(LDA_I, 0x4C).abs(STA_A, 0x1C00); // step to half track 37 (unformatted, noise)
+    a.imm(LDA_I, 0x4F).abs(STA_A, 0x1C00); // step to half track 37 (unformatted, noise)
     a.imm(LDY_I, 0);
     a.l("rd").br(BVC, "rd").b(&[CLV]).abs(LDA_A, 0x1C01).abs(STA_AY, 0x0400).b(&[INY]).jmp("rd");
     let rom = build_rom(&a.finish(), &[], None);

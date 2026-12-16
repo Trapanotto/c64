@@ -10,7 +10,9 @@ Takt: 985248 Hz, 63 Zyklen/Zeile, 312 Zeilen. Keine externen Rust-Crates. Kein `
 3. `cpu.set_irq(vic.irq() || cia1.irq() || cart)`, `cpu.set_nmi(cia2.irq() || restore)`
 4. `cpu.tick(bus, rdy = vic.ba())` – genau ein Buszugriff
 5. `sid.tick()`
-6. 1541 anteilig (1 MHz gegen 985248 Hz, Akkumulator), IEC-Leitungen danach neu berechnen
+6. 1541 anteilig (1 MHz gegen 985248 Hz, Akkumulator). Das Laufwerk sieht dabei die C64-Ausgänge (CIA2 PA) vom
+   Stand VOR dem CPU-Zugriff dieses Zyklus: ein Schreibzugriff auf $DD00 in Zyklus n wirkt erst in den Laufwerkstakten
+   von Zyklus n+1, Laufwerksausgaben sind für den C64 ab Zyklus n+1 sichtbar. IEC-Leitungen danach neu berechnen.
 
 Registerzugriffe der CPU liegen also NACH dem tick der Chips im selben Zyklus. Jeder Chip modelliert
 seine internen Verzögerungen (z. B. CIA-Interrupt einen Zyklus nach Unterlauf) relativ zu dieser Reihenfolge.
@@ -108,6 +110,10 @@ impl Drive {
 }
 ```
 Geräteadresse 8. Echte GCR-Bitströme, Bitraten je Zone, Byte-Ready über SO, VIA 6522 x2 zyklengenau.
+Speicher: RAM bei A11=A12=0 (gespiegelt bis $7FFF), VIA1 $1800/VIA2 $1C00 mit Spiegeln, sonst offener Bus
+(letzter Datenbuswert); `drive::decode(addr)` liefert den Bereich. Schrittmotor: Kopf folgt der Spulenphase
+mit `drive::STEP_CYCLES` Verzögerung je Halbspur. D64 wird wie in VICE in GCR gewandelt (Lücken, Spurversatz,
+Fehlercodes).
 
 ## c64-media (ohne Abhängigkeiten)
 ```rust
