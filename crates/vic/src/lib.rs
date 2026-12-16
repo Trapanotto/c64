@@ -94,6 +94,7 @@ pub struct Vic {
     display: bool,
     bad: bool,
     den_latch: bool,
+    disp_pending: bool,
     vbuf: [u8; 64],
     cbuf: [u8; 64],
     refresh: u8,
@@ -179,6 +180,7 @@ impl Vic {
             display: false,
             bad: false,
             den_latch: false,
+            disp_pending: false,
             vbuf: [0; 64],
             cbuf: [0; 64],
             refresh: 0xff,
@@ -353,6 +355,12 @@ impl Vic {
                 self.regs[r] = val;
                 if self.line == 0x30 && val & 0x10 != 0 {
                     self.den_latch = true;
+                }
+                // the bad line condition is compared with the raster line of
+                // the write cycle; in cycle 63 the next tick already counts
+                // the new line (fldscroll: YSCROLL = line & 7 in cycle 63)
+                if self.cyc == 63 && self.den_latch && (0x30..=0xf7).contains(&self.line) && (self.line as u8 & 7) == val & 7 {
+                    self.disp_pending = true;
                 }
                 self.update_raster_irq();
             }
@@ -715,8 +723,9 @@ impl Vic {
             }
         }
 
-        if new_bad {
+        if new_bad || self.disp_pending {
             self.display = true;
+            self.disp_pending = false;
         }
     }
 
@@ -1092,6 +1101,7 @@ impl Snap for Vic {
         self.display.snap(s);
         self.bad.snap(s);
         self.den_latch.snap(s);
+        self.disp_pending.snap(s);
         self.vbuf.snap(s);
         self.cbuf.snap(s);
         self.refresh.snap(s);
