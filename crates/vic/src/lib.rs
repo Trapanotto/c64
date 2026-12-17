@@ -150,7 +150,6 @@ pub struct Vic {
     pend_reg: [u8; PEND],
     pend_mask: [u8; PEND],
     pend_val: [u8; PEND],
-    pub tune: [u8; 8],
     frame_ready: bool,
     started: bool,
     front: Vec<u8>,
@@ -230,7 +229,6 @@ impl Vic {
             pend_reg: [0; PEND],
             pend_mask: [0; PEND],
             pend_val: [0; PEND],
-            tune: [4, 0, 4, 1, 2, 3, 2, 0],
             frame_ready: false,
             started: false,
             front: Vec::new(),
@@ -248,9 +246,7 @@ impl Vic {
     pub fn reset(&mut self) {
         let front = std::mem::take(&mut self.front);
         let back = std::mem::take(&mut self.back);
-        let tune = self.tune;
         *self = Self::blank();
-        self.tune = tune;
         self.front = front;
         self.back = back;
     }
@@ -424,23 +420,26 @@ impl Vic {
         self.pend_n -= 1;
     }
 
-    /// Pixel-side registers: their render copies change after a delay.
+    /// Pixel-side registers: their render copies change after a delay in
+    /// pixels from the start of the group following the write (found with
+    /// spritesplit, colorsplit, fetchsplit, modesplit/videomode):
+    /// sprite X 4, ECM/BMM 0, XSCROLL 4, MCM 1, priority 2, sprite MC 3,
+    /// X expansion 2, all other bits 0.
     fn schedule_write(&mut self, r: usize, val: u8) {
-        let t = self.tune;
         match r {
-            0x00..=0x10 => self.schedule(r as u8, 0xff, val, t[0]),
+            0x00..=0x10 => self.schedule(r as u8, 0xff, val, 4),
             0x11 => {
-                self.schedule(0x11, 0x60, val, t[1]);
+                self.schedule(0x11, 0x60, val, 0);
                 self.schedule(0x11, 0x9f, val, 0);
             }
             0x16 => {
-                self.schedule(0x16, 0x07, val, t[2]);
-                self.schedule(0x16, 0x10, val, t[3]);
-                self.schedule(0x16, 0xe8, val, t[7]);
+                self.schedule(0x16, 0x07, val, 4);
+                self.schedule(0x16, 0x10, val, 1);
+                self.schedule(0x16, 0xe8, val, 0);
             }
-            0x1b => self.schedule(0x1b, 0xff, val, t[4]),
-            0x1c => self.schedule(0x1c, 0xff, val, t[5]),
-            0x1d => self.schedule(0x1d, 0xff, val, t[6]),
+            0x1b => self.schedule(0x1b, 0xff, val, 2),
+            0x1c => self.schedule(0x1c, 0xff, val, 3),
+            0x1d => self.schedule(0x1d, 0xff, val, 2),
             _ => {}
         }
     }

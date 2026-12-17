@@ -331,8 +331,3 @@ pub extern "C" fn c64_bp_clear() {
 pub extern "C" fn c64_test_exit() -> i32 {
     st().m.sys.test_exit.map_or(-1, |v| v as i32)
 }
-
-#[no_mangle]
-pub extern "C" fn c64_vic_tune(i: u32, v: u32) {
-    st().m.sys.vic.tune[i as usize & 7] = v as u8;
-}
