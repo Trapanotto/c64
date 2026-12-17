@@ -94,6 +94,10 @@ impl C64 {
     #[inline]
     fn update_iec(&mut self) -> bool {
         let pa = self.sys.cia2.pa_out();
+        self.update_iec_from(pa)
+    }
+    #[inline]
+    fn update_iec_from(&mut self, pa: u8) -> bool {
         let on = self.drive_active();
         self.sys.iec_clk = pa & 0x10 != 0 || on && self.drive.clk_out();
         self.sys.iec_data = pa & 0x20 != 0 || on && self.drive.data_out();
@@ -118,18 +122,20 @@ impl C64 {
         }
         let ba = self.sys.vic.ba();
         self.sys.stalled = !ba;
+        let pa_before = self.sys.cia2.pa_out();
         self.cpu.tick(&mut self.sys, ba);
         self.sys.sid.tick();
         self.sys.cycles += 1;
-        let mut atn = self.update_iec();
+        let mut atn = self.update_iec_from(pa_before);
         self.drive_acc += DRIVE_HZ;
         while self.drive_acc >= CLOCK_HZ {
             self.drive_acc -= CLOCK_HZ;
             if self.drive_active() {
                 self.drive.tick(atn, self.sys.iec_clk, self.sys.iec_data);
-                atn = self.update_iec();
+                atn = self.update_iec_from(pa_before);
             }
         }
+        self.update_iec();
     }
 
     #[inline]
