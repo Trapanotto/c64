@@ -53,6 +53,6 @@ Liegen eigene ROMs als `basic.rom`, `kernal.rom`, `chargen.rom` und `1541.rom` i
 - Nur PAL.
 - Der freie KERNAL hat ein anderes Zeitverhalten als das Original. Einzelne Spiele zeigen damit Bildfehler, die mit dem Original-ROM nicht auftreten.
 - SID-Filter und kombinierte Wellenformen sind Näherungen.
-- Die VICE-Tests für das Laufwerk bestehen alle. Bei VIC-II, CIA, Interrupts und SID schlagen noch etliche fehl, daran wird gearbeitet.
+- Von den 952 VICE-Testläufen, die für die nachgebildeten Chips gelten, bestehen 838 (mit Original-ROMs). Offen sind vor allem das Schieberegister der CIA, Mischwellenformen und Hüllkurvendetails des SID sowie Moduswechsel und Sprite-Tricks des VIC-II.
 
 Aufbau und Schnittstellen: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
