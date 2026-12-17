@@ -299,3 +299,17 @@ fn iec_write_reaches_drive_one_cycle_later() {
     c.run_cycles(1);
     assert!(!atn_at_drive(&c));
 }
+
+/// Spielstände einer älteren Formatversion werden abgelehnt, der laufende Zustand bleibt unverändert.
+#[test]
+fn older_state_version_is_rejected() {
+    let mut c = bare(&[0xe6, 0x10, 0x4c, 0x00, 0xe0]);
+    c.run_cycles(1000);
+    let now = c.save_state();
+    let mut old = now.clone();
+    let n = std::mem::size_of_val(&c64_machine::SNAP_MAGIC);
+    old[n..n + 2].copy_from_slice(&1u16.to_le_bytes());
+    assert!(c.load_state(&old).is_err());
+    assert!(c.save_state() == now);
+    assert!(c.load_state(&now).is_ok());
+}

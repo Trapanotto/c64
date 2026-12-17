@@ -38,11 +38,21 @@ cargo test --workspace --release
 
 Der erste Befehl lädt rund 40 MB Referenzdaten von [SingleStepTests/65x02](https://github.com/SingleStepTests/65x02) (MIT). Damit wird jeder CPU-Befehl Zyklus für Zyklus verglichen. Ohne die Daten wird dieser Test übersprungen.
 
+Mit den Testprogrammen des Emulators VICE lässt sich das Zusammenspiel der Chips prüfen:
+
+```
+node tools/fetch-vice-tests.mjs
+cargo build --release -p c64-wasm --target wasm32-unknown-unknown
+node tools/run-vice-tests.mjs
+```
+
+Liegen eigene ROMs als `basic.rom`, `kernal.rom`, `chargen.rom` und `1541.rom` in `roms/user/` (von Git ausgeschlossen), benutzt der Testlauf sie. Ein Teil der Tests braucht das Original-KERNAL, die Laufwerkstests brauchen das 1541-ROM.
+
 ## Bekannte Grenzen
 
 - Nur PAL.
-- Die 1541 wurde bisher nur mit eigenen Test-ROMs geprüft.
+- Der freie KERNAL hat ein anderes Zeitverhalten als das Original. Einzelne Spiele zeigen damit Bildfehler, die mit dem Original-ROM nicht auftreten.
 - SID-Filter und kombinierte Wellenformen sind Näherungen.
-- Einige Feinheiten von VIC-II und CIA folgen der Dokumentation und sind nicht gegen echte Hardware gemessen.
+- Die VICE-Tests für das Laufwerk bestehen alle. Bei VIC-II, CIA, Interrupts und SID schlagen noch etliche fehl, daran wird gearbeitet.
 
 Aufbau und Schnittstellen: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
