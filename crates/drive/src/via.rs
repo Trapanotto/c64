@@ -53,12 +53,13 @@ pub struct Via {
     ca2_pulse: u8,
     cb2_pulse: u8,
     pb6: bool,
+    t2_reload8: bool,
 }
 
 impl_snap!(Via {
     pa_in, pb_in, ora, orb, ddra, ddrb, t1c, t1l, t2c, t2l, t2_new, t1_load, t2_load, t1_armed, t2_armed,
     pb7, acr, pcr, ifr, ier, sr, sr_bits, sr_active, sr_clk, sr_out, ira, irb, ca1, ca2, cb1, cb2,
-    ca2_out, cb2_out, ca2_pulse, cb2_pulse, pb6
+    ca2_out, cb2_out, ca2_pulse, cb2_pulse, pb6, t2_reload8
 });
 
 impl Default for Via { fn default() -> Self { Self::new() } }
@@ -71,7 +72,7 @@ impl Via {
             t1_armed: false, t2_armed: false, pb7: true, acr: 0, pcr: 0, ifr: 0, ier: 0,
             sr: 0, sr_bits: 0, sr_active: false, sr_clk: true, sr_out: true, ira: 0, irb: 0,
             ca1: true, ca2: true, cb1: true, cb2: true, ca2_out: true, cb2_out: true,
-            ca2_pulse: 0, cb2_pulse: 0, pb6: true,
+            ca2_pulse: 0, cb2_pulse: 0, pb6: true, t2_reload8: false,
         }
     }
 
@@ -120,13 +121,12 @@ impl Via {
             self.t1c = self.t1l;
         } else if self.t1c == 0 {
             self.t1c = 0xFFFF;
-            if self.acr & 0x40 != 0 {
+            // Only a write to T1CH arms the interrupt; in free-run mode it stays armed, a one-shot
+            // underflow disarms it even if free-run is selected later (VICE viacore, via3a).
+            if self.t1_armed {
                 self.ifr |= IFR_T1;
                 self.pb7 = !self.pb7;
-            } else if self.t1_armed {
-                self.ifr |= IFR_T1;
-                self.pb7 = true;
-                self.t1_armed = false;
+                if self.acr & 0x40 == 0 { self.t1_armed = false; }
             }
             self.t1_load = true;
         } else {
@@ -145,14 +145,23 @@ impl Via {
                 if self.t2c == 0 && self.t2_armed { self.ifr |= IFR_T2; self.t2_armed = false; }
             }
             self.pb6 = pb6;
+        } else if self.t2_reload8 {
+            // 8 bit mode: the cycle after the low byte showed $FF it is reloaded from the latch.
+            self.t2_reload8 = false;
+            self.t2c = (self.t2c & 0xFF00) | self.t2l as u16;
+            if srm == 1 || srm == 4 || srm == 5 { self.sr_clock(); }
         } else if srm == 1 || srm == 4 || srm == 5 {
-            // Shift register clocked by T2: only the low byte counts and reloads.
+            // Shift register clocked by T2: the low byte counts N..0, $FF, then reloads (period N+2).
+            // Each low underflow still decrements the high byte; 0000 -> FFFF raises the (one) T2
+            // interrupt as in 16 bit mode (VICE viacore t2_zero/underflow alarms, via20).
             let lo = self.t2c as u8;
             if lo == 0 {
-                self.t2c = (self.t2c & 0xFF00) | self.t2l as u16;
-                self.sr_clock();
+                let hi = ((self.t2c >> 8) as u8).wrapping_sub(1);
+                if hi == 0xFF && self.t2_armed { self.ifr |= IFR_T2; self.t2_armed = false; }
+                self.t2c = (hi as u16) << 8 | 0xFF;
+                self.t2_reload8 = true;
             } else {
-                self.t2c = (self.t2c & 0xFF00) | (lo - 1) as u16;
+                self.t2c -= 1;
             }
         } else {
             if self.t2c == 0 && self.t2_armed { self.ifr |= IFR_T2; self.t2_armed = false; }
@@ -295,18 +304,28 @@ impl Via {
                 self.t1_load = true;
                 self.ifr &= !IFR_T1;
                 self.t1_armed = true;
-                if self.acr & 0x80 != 0 { self.pb7 = false; }
+                self.pb7 = false;
             }
             7 => { self.t1l = (self.t1l & 0x00FF) | (v as u16) << 8; self.ifr &= !IFR_T1; }
             8 => self.t2l = v,
             9 => {
                 self.t2_new = self.t2l as u16 | (v as u16) << 8;
                 self.t2_load = true;
+                self.t2_reload8 = false;
                 self.ifr &= !IFR_T2;
                 self.t2_armed = true;
             }
             10 => { self.sr = v; self.sr_start(); }
-            11 => self.acr = v,
+            11 => {
+                // Switching T2 between clock and PB6 counting takes effect one cycle late: the counter
+                // holds for a cycle when started and decrements once more when stopped (VICE viacore).
+                if (self.acr ^ v) & 0x20 != 0 && !self.t2_load {
+                    self.t2_new = if v & 0x20 != 0 { self.t2c.wrapping_sub(1) } else { self.t2c };
+                    self.t2_load = true;
+                }
+                if (self.acr ^ v) & v & 0x80 != 0 { self.pb7 = true; }
+                self.acr = v;
+            }
             12 => { self.pcr = v; self.ca2_out = true; self.cb2_out = true; }
             13 => self.ifr &= !(v & 0x7F),
             14 => if v & 0x80 != 0 { self.ier |= v & 0x7F } else { self.ier &= !(v & 0x7F) },
@@ -509,5 +528,64 @@ mod tests {
         }
         assert_eq!(bits, vec![1, 0, 1, 1, 0, 0, 0, 1]);
         assert_ne!(v.peek(13) & IFR_SR, 0);
+    }
+
+    fn t2(v: &Via) -> u16 { v.peek(8) as u16 | (v.peek(9) as u16) << 8 }
+
+    #[test]
+    fn t2_mode_switch_takes_a_cycle() {
+        // via1 G: T2 stopped (PB6 mode) at 0; switching to clock mode holds 0 for one cycle.
+        let mut v = Via::new();
+        v.write(11, 0x20);
+        v.write(8, 0);
+        v.write(9, 0);
+        v.tick();
+        v.write(11, 0x00);
+        let mut seen = vec![];
+        for _ in 0..4 { v.tick(); seen.push(t2(&v)); }
+        assert_eq!(seen, vec![0, 0xFFFF, 0xFFFE, 0xFFFD]);
+        // Stopping: one more decrement, then the counter holds.
+        v.write(11, 0x20);
+        v.tick();
+        assert_eq!(t2(&v), 0xFFFC);
+        v.tick();
+        v.tick();
+        assert_eq!(t2(&v), 0xFFFC);
+    }
+
+    #[test]
+    fn t1_free_run_needs_t1ch_write() {
+        // via3a: after a one-shot underflow, selecting free-run does not bring interrupts back.
+        let mut v = Via::new();
+        v.write(4, 2);
+        v.write(5, 0);
+        for _ in 0..10 { v.tick(); }
+        assert_ne!(v.peek(13) & IFR_T1, 0);
+        v.write(13, IFR_T1);
+        v.write(11, 0x40);
+        for _ in 0..50 { v.tick(); assert_eq!(v.peek(13) & IFR_T1, 0); }
+        v.write(5, 0);
+        let mut n = 0;
+        for _ in 0..50 { v.tick(); if v.peek(13) & IFR_T1 != 0 { n += 1; v.write(13, IFR_T1); } }
+        assert_eq!(n, 12); // period 2+2
+    }
+
+    #[test]
+    fn t2_eight_bit_mode() {
+        // via20: SR free-run under T2. Low byte N..0, FF, reload (period N+2); the high byte
+        // counts low underflows and 0000 -> FFFF raises the T2 interrupt once.
+        let mut v = Via::new();
+        v.write(11, 0x10);
+        v.write(8, 2);
+        v.write(9, 1);
+        let mut seen = vec![];
+        let mut irq = vec![];
+        for c in 1..=14 {
+            v.tick();
+            seen.push(t2(&v));
+            if v.peek(13) & IFR_T2 != 0 { irq.push(c); v.write(13, IFR_T2); }
+        }
+        assert_eq!(seen, vec![0x102, 0x101, 0x100, 0x0FF, 0x002, 0x001, 0x000, 0xFFFF, 0xFF02, 0xFF01, 0xFF00, 0xFEFF, 0xFE02, 0xFE01]);
+        assert_eq!(irq, vec![8]);
     }
 }

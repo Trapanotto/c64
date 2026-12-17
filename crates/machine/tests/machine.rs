@@ -276,3 +276,26 @@ fn joystick_is_visible_on_output_pins() {
         assert_eq!((c.sys.ram[0x10], c.sys.ram[0x11]), (0xff, !bits), "Port 1, {bits}");
     }
 }
+
+/// Ein C64-Schreibzugriff auf $DD00 in Zyklus n erreicht die 1541 erst in den Laufwerkstakten des
+/// naechsten C64-Zyklus (wie in VICE, wo das Laufwerk vor dem Zugriff bis Takt n nachgezogen wird).
+/// Sonst kommen schnelle 2-Bit-Uebertragungen (viavarious-Rahmen) gelegentlich zu frueh.
+#[test]
+fn iec_write_reaches_drive_one_cycle_later() {
+    // DDR setzen: ATN (Bit 3) wird Ausgang mit 0 = frei; vorher (Eingang) gilt ATN als gezogen.
+    let mut c = bare(&[0xa9, 0x00, 0x8d, 0x00, 0xdd, 0xa9, 0x3f, 0x8d, 0x02, 0xdd, 0x4c, 0x0a, 0xe0]);
+    assert!(c.set_rom(RomKind::Drive, &vec![0xea; 0x4000]));
+    c.reset();
+    let atn_at_drive = |c: &C64| c.drive.via1().pb_in & 0x80 != 0;
+    let mut n = 0;
+    while c.sys.cia2.pa_out() & 8 != 0 {
+        assert!(atn_at_drive(&c));
+        c.run_cycles(1);
+        n += 1;
+        assert!(n < 100);
+    }
+    // In dem Zyklus, in dem der C64 ATN loslaesst, sieht das Laufwerk noch ATN gezogen.
+    assert!(atn_at_drive(&c));
+    c.run_cycles(1);
+    assert!(!atn_at_drive(&c));
+}
