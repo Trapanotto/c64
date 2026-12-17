@@ -312,7 +312,8 @@ impl Sys {
             8..=0xb => self.color[(a & 0x3ff) as usize] = v & 0xf,
             0xc => {
                 self.cia1.write(r, v);
-                if r < 4 {
+                // Ports, DDRs and CRA/CRB (PB6/PB7 timer output on or off) change the pin levels.
+                if r < 4 || r >= 14 {
                     self.scan_keys()
                 }
             }
