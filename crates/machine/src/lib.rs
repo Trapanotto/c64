@@ -16,7 +16,7 @@ pub use sys::{poke, Sys};
 pub const CLOCK_HZ: u32 = 985_248;
 const DRIVE_HZ: u32 = 1_000_000;
 pub const SNAP_MAGIC: u32 = 0x4e53_3436; // "64SN"
-const SNAP_VERSION: u16 = 2;
+const SNAP_VERSION: u16 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RomKind {
